@@ -87,10 +87,11 @@ export function resolveBase(root, explicit, config = {}) {
 }
 
 export function changedFiles(root, base, config = {}) {
-  const diff = git(root, ['diff', '--name-only', '--diff-filter=ACMR', base]);
+  // -z：中文等非 ASCII 路径默认会被转义加引号，按行切出来的路径找不到文件。
+  const diff = git(root, ['diff', '-z', '--name-only', '--diff-filter=ACMR', base]);
   if (diff.status !== 0) throw new Error(`git diff ${base} 失败：${diff.stderr.trim().slice(0, 120)}`);
-  const untracked = git(root, ['ls-files', '--others', '--exclude-standard']);
-  const all = [...new Set([...diff.stdout.split('\n'), ...(untracked.status === 0 ? untracked.stdout.split('\n') : [])].filter(Boolean))].sort();
+  const untracked = git(root, ['ls-files', '-z', '--others', '--exclude-standard']);
+  const all = [...new Set([...diff.stdout.split('\0'), ...(untracked.status === 0 ? untracked.stdout.split('\0') : [])].filter(Boolean))].sort();
   const include = config.mutation?.include;
   const exclude = config.mutation?.exclude ?? [];
   return all.filter((file) => existsSync(resolve(root, file)))
@@ -234,6 +235,10 @@ async function selfTest() {
       assert.deepEqual(changedFiles(repo, base, { mutation: { exclude: ['src/new.py'] } }), ['src/a.py']);
       assert.equal(resolveBase(repo, 'v1', { mutation: { base: 'v0' } }), 'v1');
       assert.equal(resolveBase(repo, null, { mutation: { base: 'v0' } }), 'v0');
+    });
+    await check('改动文件：中文文件名不被 git 转义吞掉', () => {
+      writeFileSync(resolve(repo, 'src/计价.py'), 'z = 2\n');
+      try { assert.ok(changedFiles(repo, 'HEAD').includes('src/计价.py')); } finally { rmSync(resolve(repo, 'src/计价.py')); }
     });
     const tool = resolve(tmp, 'fake-stryker.sh');
     writeFileSync(tool, '#!/bin/sh\necho "files:$HARNESS_MUTATE_FILES" | tr "\\n" " "\necho\necho "args:$*"\nprintf "[Survived] ArithmeticOperator\\nsrc/a.py:1:5\\n"\necho "All files |  75.00 |  3 |  0 |  1 |  0 |  0 |"\nexit 1\n');

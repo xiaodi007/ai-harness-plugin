@@ -21,8 +21,9 @@ const git = (cwd, args) => spawnSync('git', args, { cwd, encoding: 'utf8', env: 
 function hasCode(root) {
   const result = git(root, ['ls-files', '-z']);
   if (result.status !== 0) return false;
-  return result.stdout.split('\0').some((path) => path && !/\.(md|markdown|txt)$/i.test(path) && !path.split('/').pop().startsWith('.'));
+  return result.stdout.split('\0').some((path) => path && isCodePath(path));
 }
+const isCodePath = (path) => !/\.(md|markdown|txt)$/i.test(path) && !path.split('/').pop().startsWith('.');
 
 function readHead(path, limit = CARD_HEAD) {
   const text = readFileSync(path, 'utf8');
@@ -110,11 +111,12 @@ export function systemWarnings(root) {
     if (uncovered.length) out.push(`地图没登记的顶层目录：${uncovered.slice(0, 5).join('、')}${uncovered.length > 5 ? ' 等' : ''}`);
     const sha = text.match(/^最后核对\s*[:：]\s*([0-9a-f]{7,40})\b/m)?.[1];
     if (sha) {
-      const diff = git(root, ['diff', '--name-only', sha, 'HEAD']);
+      const diff = git(root, ['diff', '-z', '--name-only', sha, 'HEAD']);
       if (diff.status !== 0) out.push(`地图「最后核对」的提交 ${sha} 找不到`);
       else {
-        const changed = diff.stdout.split('\n').filter(Boolean).length;
-        if (changed >= MAP_STALE_FILES) out.push(`地图核对（${sha.slice(0, 7)}）以来改了 ${changed} 个文件，可能过期`);
+        // 地图管代码结构：任务卡、文档的改动不算。
+        const changed = diff.stdout.split('\0').filter((path) => path && isCodePath(path)).length;
+        if (changed >= MAP_STALE_FILES) out.push(`地图核对（${sha.slice(0, 7)}）以来改了 ${changed} 个代码文件，可能过期`);
       }
     } else out.push('地图没写「最后核对：提交号」');
   }
@@ -261,11 +263,18 @@ function selfTest() {
       assert.match(line, /地图里的路径不存在：worker/); assert.match(line, /地图没登记的顶层目录：web/); assert.match(line, /没写「最后核对/);
       assert.doesNotMatch(line, /没登记的顶层目录：.*docs/);
     });
+    check('核对以来只改了文档：不算地图过期', () => {
+      // 中文文件名：git 默认会把路径转义加引号，结尾不再是 .md。
+      for (let i = 0; i < 40; i++) track(sys, `docs/任务/2026-11-01-卡${i}.md`, `# ${i}\n`);
+      commit('docs only');
+      system(['| 服务 | server | 业务 | — | — |', '| 前端 | web | 页面 | — | — |'], `最后核对：${head}`);
+      assert.doesNotMatch(foundationWarnings(sys).join('\n'), /可能过期/);
+    });
     check('核对以来改动过多、提交号找不到', () => {
       for (let i = 0; i < 30; i++) track(sys, `server/m${i}.py`, `x = ${i}\n`);
       commit('many');
       system(['| 服务 | server | 业务 | — | — |', '| 前端 | web | 页面 | — | — |'], `最后核对：${head}`);
-      assert.match(foundationWarnings(sys).join('\n'), /以来改了 30 个文件，可能过期/);
+      assert.match(foundationWarnings(sys).join('\n'), /以来改了 30 个代码文件，可能过期/);
       system(['| 服务 | server | 业务 | — | — |', '| 前端 | web | 页面 | — | — |'], '最后核对：deadbeef');
       assert.match(foundationWarnings(sys).join('\n'), /deadbeef 找不到/);
     });

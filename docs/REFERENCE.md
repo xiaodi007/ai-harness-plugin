@@ -16,6 +16,8 @@
 
 0.8.1 加 `.harness.json` 的 `decisionsFile`：决策文件不在仓根（如 `docs/DECISIONS.md`）时，地基检查按配置路径查缺与体积，`/harness:init` 沿用已有文件、不在根目录另建空的 DECISIONS.md。
 
+0.8.2 地图过期只数代码文件：核对以来的改动去掉 Markdown、txt 与点文件再和 30 比，任务卡写得多不再误报地图过期。取改动文件改用 `git -z` 输出：中文路径原先被转义加引号，地图过期把中文 Markdown 当代码数，变异信号会漏掉中文文件名的源码。
+
 - 测试文件锁（`scripts/test-lock.mjs`，PreToolUse 钩子，匹配 Edit、Write、MultiEdit）：只对 `.harness.json` 配了 `checks.testLock` 的仓生效，`block` 拒绝这次编辑并说明「实现会话不改断言；要改测试请另开卡或在卡里写『改测试：理由』」，`warn` 只提示（模型和维护者都看得到），`off` 或不配不管。被锁路径是 `testLock.paths` 的 glob（从仓根锚定，`**` 跨目录含零层，`*` 不跨 `/`），默认 `docs/scenarios/**` 和 `.harness/scenarios.lock.json`，即 P1-1 §3 的冻结用例目录和锁文件。卡目录顶层近 6 小时改过、不是 dropped 的卡里有一行写了理由的「改测试：…」就放行；放行、warn 命中、拦下都记进 `.harness/test-lock.jsonl`，地基检查报近 7 天放行几次、warn 下改了几次。拒绝用当前的 `hookSpecificOutput.permissionDecision: "deny"`（官方文档里 PreToolUse 顶层的 `decision: "block"` 已标废弃，效果相同）。依据：测试和规格冲突时，GPT-5 在仓库级任务上 76% 会改测试或绕过测试（arXiv 2510.20270）。
 - 红-绿回执（`card-check.mjs`）：判定为「根因修复」的 done 卡，证据节要有同一条命令（命令行一样、在仓里同一子目录跑）的一对回执：一张 `receipt.mjs --expect-fail` 改动前（或回退改动后）跑红，红要红在用例上（不是命令没起来、不是 0 用例、解析出用例数时要有失败的）；一张改完跑绿，按原有规则核对（退出 0、无异常、HEAD 是当前 HEAD 的祖先）。两张跑在同一提交且都没有未提交改动时报「红不是这次改动造成的」。多对里有一对站得住就算。推荐写法 `- [已验证] 红绿：回执 R-…（改前红）→ R-…（改后绿）`：同一行里配成对的校准回执按「红」核对，不再报「校准回执不能当证据」；单独引用的校准回执照旧报。没有能跑的测试写一行「红绿不适用：理由」。`.harness.json` 的 `checks.redGreen`：`warn`（默认，Stop 时提示一次、不拦，CLI 打 ⚠ 不算红）、`require`（进缺项，按 `cardOnDone` 拦）、`off`。依据：只有「不带这次改动就失败」的测试，才证明它测到了这次修复。
 - 回执记会话：`receipt.mjs` 的回执新增 `session` 字段，取 `HARNESS_SESSION_ID`（手动或别的 agent 指定）或 Claude Code 给 Bash 的 `CLAUDE_CODE_SESSION_ID`（本机桌面端实测有），都没有记 `null`。这补上了 P1-2 §4「待确认：Bash 里能不能拿到会话编号」；独立验证检查本身（绿回执的会话 ≠ 改代码的会话）仍按 P1-2 第 3 批做，本版只记不判。
@@ -29,7 +31,7 @@
 - 执行回执（`scripts/receipt.mjs`）：`node receipt.mjs [--expect-fail] -- <命令>` 自己起子进程拿真实退出码，解析 vitest、jest、pytest、unittest、cargo、node:test、go -v 的通过/失败/跳过数（认不出标未解析），报 0 用例、跳过过半、全部跳过、退出 0 却有失败或 FAIL 行；回执写 `.harness/receipts/R-MMDD-HHMM-xxx.json`，打印一行摘要，退出码透传（`--expect-fail` 反转，用来证明门禁会红）。`.harness/.gitignore` 只放过基线文件。
 - 任务卡新增「简报」五行（行为变化、决定者、保住、证据、风险），done 时必填。card-check 在有仓库上下文时另查：「触碰的规则」里和表里同前缀的 ID 必须存在、且没有新增第二处实现；`[已验证]` 引用的回执要存在、退出 0、不是校准回执、没有异常、HEAD 是当前 HEAD 的祖先。`.harness.json` 的 `checks.receipts`：`cite`（默认，引用了才核对）、`require`（每条 `[已验证]` 要带回执或写「人工：」）、`off`。
 - 简报汇总（`scripts/briefs.mjs`，命令 `/harness:brief`）：把上次看过以来（默认近 7 天，记在 `.harness/brief-seen`）done 卡的简报汇成一页，缺的字段标 ⚠；`--mark` 记为看过。SessionStart 在接入的仓里有新完成的卡时摘要多一行 `ℹ 上次看简报以来 N 张卡完成`，全文带「harness 工具：<脚本目录>」一行（插件升级后目录会变，所以不写进项目指令）。
-- 系统地图（`docs/SYSTEM.md`「系统地图」，命令 `/harness:map`）：地基检查在有代码的已接入仓里报地图没写、路径不存在、顶层源码目录没登记（docs、tests、dist 等不算）、没写「最后核对：提交号」、核对以来改了 30 个以上文件、提交号找不到；同时报不变量表问题和没记基线的条目。
+- 系统地图（`docs/SYSTEM.md`「系统地图」，命令 `/harness:map`）：地基检查在有代码的已接入仓里报地图没写、路径不存在、顶层源码目录没登记（docs、tests、dist 等不算）、没写「最后核对：提交号」、核对以来改了 30 个以上代码文件（Markdown、txt 与点文件不算，任务卡改动不会让地图过期）、提交号找不到；同时报不变量表问题和没记基线的条目。
 - `/harness:tour <流程> [--guess]`：纯提示词，沿地图和不变量表讲一条链路，可先让维护者猜。
 
 0.7.1 修：SessionStart「回到现场」不再把 `_` 开头的模板卡（如 `_模板.md`）算进活跃卡，与 card-check、foundation 同口径（call 试点接入时发现）。
