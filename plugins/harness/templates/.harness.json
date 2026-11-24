@@ -1,7 +1,8 @@
 {
   "methodology": "v1",
-  "templates": "0.8.0",
+  "templates": "0.8.1",
   "cardDir": "docs/tasks",
+  "decisionsFile": "DECISIONS.md",
   "budgets": {
     "agentsLines": 200,
     "decisionsKB": 100,

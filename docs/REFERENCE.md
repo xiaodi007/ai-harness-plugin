@@ -14,6 +14,8 @@
 
 0.8.0 加「防全绿没用的测试」三件（D9，依据见 ai-use 仓 `研究/外部稿/grok-2026-11-13-多模型互评偏差/`；与 `设计/P1-1-收敛看板与发布闸.md` §3 冻结用例、`设计/P1-2-验收表与项目体检.md` §4 写的人不判自己对齐）。默认都偏保守：能提示的不拦。
 
+0.8.1 加 `.harness.json` 的 `decisionsFile`：决策文件不在仓根（如 `docs/DECISIONS.md`）时，地基检查按配置路径查缺与体积，`/harness:init` 沿用已有文件、不在根目录另建空的 DECISIONS.md。
+
 - 测试文件锁（`scripts/test-lock.mjs`，PreToolUse 钩子，匹配 Edit、Write、MultiEdit）：只对 `.harness.json` 配了 `checks.testLock` 的仓生效，`block` 拒绝这次编辑并说明「实现会话不改断言；要改测试请另开卡或在卡里写『改测试：理由』」，`warn` 只提示（模型和维护者都看得到），`off` 或不配不管。被锁路径是 `testLock.paths` 的 glob（从仓根锚定，`**` 跨目录含零层，`*` 不跨 `/`），默认 `docs/scenarios/**` 和 `.harness/scenarios.lock.json`，即 P1-1 §3 的冻结用例目录和锁文件。卡目录顶层近 6 小时改过、不是 dropped 的卡里有一行写了理由的「改测试：…」就放行；放行、warn 命中、拦下都记进 `.harness/test-lock.jsonl`，地基检查报近 7 天放行几次、warn 下改了几次。拒绝用当前的 `hookSpecificOutput.permissionDecision: "deny"`（官方文档里 PreToolUse 顶层的 `decision: "block"` 已标废弃，效果相同）。依据：测试和规格冲突时，GPT-5 在仓库级任务上 76% 会改测试或绕过测试（arXiv 2510.20270）。
 - 红-绿回执（`card-check.mjs`）：判定为「根因修复」的 done 卡，证据节要有同一条命令（命令行一样、在仓里同一子目录跑）的一对回执：一张 `receipt.mjs --expect-fail` 改动前（或回退改动后）跑红，红要红在用例上（不是命令没起来、不是 0 用例、解析出用例数时要有失败的）；一张改完跑绿，按原有规则核对（退出 0、无异常、HEAD 是当前 HEAD 的祖先）。两张跑在同一提交且都没有未提交改动时报「红不是这次改动造成的」。多对里有一对站得住就算。推荐写法 `- [已验证] 红绿：回执 R-…（改前红）→ R-…（改后绿）`：同一行里配成对的校准回执按「红」核对，不再报「校准回执不能当证据」；单独引用的校准回执照旧报。没有能跑的测试写一行「红绿不适用：理由」。`.harness.json` 的 `checks.redGreen`：`warn`（默认，Stop 时提示一次、不拦，CLI 打 ⚠ 不算红）、`require`（进缺项，按 `cardOnDone` 拦）、`off`。依据：只有「不带这次改动就失败」的测试，才证明它测到了这次修复。
 - 回执记会话：`receipt.mjs` 的回执新增 `session` 字段，取 `HARNESS_SESSION_ID`（手动或别的 agent 指定）或 Claude Code 给 Bash 的 `CLAUDE_CODE_SESSION_ID`（本机桌面端实测有），都没有记 `null`。这补上了 P1-2 §4「待确认：Bash 里能不能拿到会话编号」；独立验证检查本身（绿回执的会话 ≠ 改代码的会话）仍按 P1-2 第 3 批做，本版只记不判。
@@ -34,8 +36,8 @@
 
 0.6.0 加「接入与交付校验」（方法论 v1 P0-1，设计见 `~/code/web2/ai-use/设计/P0-1-接入器与任务卡.md`）：
 
-- `/harness:init`：把 `plugins/harness/templates/` 里缺的地基拷进仓库（AGENTS.md、只含 `@AGENTS.md` 的 CLAUDE.md、PROJECT.md、DECISIONS.md、docs/SYSTEM.md、任务卡 README 与 `_模板.md`、`.harness.json`），**已有文件一律不覆盖**，只给建议；已有 `docs/tasks`、`docs/协作/任务` 或 `tasks` 就沿用。落盘由 `scripts/init.mjs` 做（`--dry-run` 预演），起草 AGENTS.md 空位和立项对话由命令里的模型做，起草稿先给维护者看。
-- SessionStart 地基检查（`scripts/foundation.mjs`）：git 仓里有非 Markdown 的跟踪文件却没有 `.harness.json` 时报「本仓未接入方法论」；已接入的报地基缺失、熵超预算（AGENTS.md 行数、DECISIONS 体积、进行中卡数，阈值读 `.harness.json` 的 `budgets`）、上月及更早的 done/dropped 卡可归档、单卡超 30KB、交付校验豁免张数。有告警时界面摘要在三行前多一行 `⚠ …`，全文最前面多一段「地基」；非 git、纯文档仓、`optOut: true`、`checks.foundation: "off"` 不报；`--ledger-only` 不带。只报警，不拦会话。
+- `/harness:init`：把 `plugins/harness/templates/` 里缺的地基拷进仓库（AGENTS.md、只含 `@AGENTS.md` 的 CLAUDE.md、PROJECT.md、DECISIONS.md、docs/SYSTEM.md、任务卡 README 与 `_模板.md`、`.harness.json`），**已有文件一律不覆盖**，只给建议；已有 `docs/tasks`、`docs/协作/任务` 或 `tasks` 就沿用；决策文件同理，`.harness.json` 配了 `decisionsFile`、或已有根目录 / `docs/` 下的 `DECISIONS.md` 就沿用，不在根目录另建。落盘由 `scripts/init.mjs` 做（`--dry-run` 预演），起草 AGENTS.md 空位和立项对话由命令里的模型做，起草稿先给维护者看。
+- SessionStart 地基检查（`scripts/foundation.mjs`）：git 仓里有非 Markdown 的跟踪文件却没有 `.harness.json` 时报「本仓未接入方法论」；已接入的报地基缺失、熵超预算（AGENTS.md 行数、DECISIONS 体积、进行中卡数，阈值读 `.harness.json` 的 `budgets`；决策文件路径读 `decisionsFile`，默认仓根 `DECISIONS.md`）、上月及更早的 done/dropped 卡可归档、单卡超 30KB、交付校验豁免张数。有告警时界面摘要在三行前多一行 `⚠ …`，全文最前面多一段「地基」；非 git、纯文档仓、`optOut: true`、`checks.foundation: "off"` 不报；`--ledger-only` 不带。只报警，不拦会话。
 - Stop 交付校验（`scripts/card-check.mjs --stop`）：只对有 `.harness.json` 的仓生效（从 cwd 往上找到 git 仓根）。卡目录顶层、近 6 小时改过、状态为 `done` 的卡，检查契约（验收剧本、改什么、保住什么）、同类扫描（不适用要写理由，至少 8 个字）、判定（根因修复 / 样例补丁二选一）、证据（至少一条带等级，且要有 `[已验证]` 或 `[未验证]`）、类别债节、交接的别重做；HTML 注释、代码围栏、`<…>` 占位不算填了。缺项时 `decision: block` 让模型补全；同一张卡每会话只拦一次（印记在 `$TMPDIR/harness-card-check/`），`stop_hook_active` 时只提示；`checks.cardOnDone` 为 `warn` 只提示、`off` 不管；卡里写「校验豁免：理由」跳过并被地基检查计数。`archive/`、`README.md`、`_` 开头的模板不扫。也可当 CLI：`node card-check.mjs <卡…>`，红了退出 1。`/harness:relay` 收口时对 done 卡跑一遍。
 - 已知局限：字段能挡空，挡不住敷衍（例如同类扫描写得够长但没真扫），试点里靠「扫描实际发现遗漏的比例」和维护者抽查补；Stop 只认文件修改时间，不认「本会话改的」。
 

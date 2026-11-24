@@ -11,7 +11,7 @@ import { sectionTable, readInvariants, readBaseline, tableProblems, SYSTEM_FILE 
 import { lockStats } from './test-lock.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-export const DEFAULTS = { cardDir: 'docs/tasks', budgets: { agentsLines: 200, decisionsKB: 100, activeCards: 12, cardKB: 30 } };
+export const DEFAULTS = { cardDir: 'docs/tasks', decisionsFile: 'DECISIONS.md', budgets: { agentsLines: 200, decisionsKB: 100, activeCards: 12, cardKB: 30 } };
 const CARD_HEAD = 4096;
 
 const gitEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))), GIT_OPTIONAL_LOCKS: '0' });
@@ -44,8 +44,9 @@ export function foundationWarnings(cwd, now = new Date()) {
   if (config.checks?.foundation === 'off') return [];
   const budgets = { ...DEFAULTS.budgets, ...(config.budgets ?? {}) };
   const cardDir = config.cardDir || DEFAULTS.cardDir;
+  const decisionsFile = config.decisionsFile || DEFAULTS.decisionsFile;
   const warnings = [];
-  const missing = ['AGENTS.md', 'DECISIONS.md', cardDir].filter((path) => !existsSync(resolve(root, path)));
+  const missing = ['AGENTS.md', decisionsFile, cardDir].filter((path) => !existsSync(resolve(root, path)));
   if (missing.length) warnings.push(`地基缺：${missing.join('、')}（/harness:init 补齐）`);
   const over = [];
   try {
@@ -53,7 +54,7 @@ export function foundationWarnings(cwd, now = new Date()) {
     if (lines > budgets.agentsLines) over.push(`AGENTS.md ${lines} 行 / ${budgets.agentsLines}`);
   } catch { /* 缺文件已在上面报。 */ }
   try {
-    const kb = Math.round(statSync(resolve(root, 'DECISIONS.md')).size / 1024);
+    const kb = Math.round(statSync(resolve(root, decisionsFile)).size / 1024);
     if (kb > budgets.decisionsKB) over.push(`DECISIONS ${kb}KB / ${budgets.decisionsKB}KB`);
   } catch { /* 同上。 */ }
   let names = [];
@@ -175,6 +176,16 @@ function selfTest() {
       const dir = repo('missing');
       writeFileSync(resolve(dir, '.harness.json'), '{}');
       assert.match(foundationWarnings(dir)[0], /地基缺：AGENTS\.md、DECISIONS\.md、docs\/tasks/);
+    });
+    check('decisionsFile 指到别处：按配置的路径查缺与体积，不再要根目录 DECISIONS.md', () => {
+      const dir = repo('decisions-elsewhere');
+      writeFileSync(resolve(dir, '.harness.json'), JSON.stringify({ decisionsFile: 'docs/DECISIONS.md', budgets: { decisionsKB: 1 } }));
+      writeFileSync(resolve(dir, 'AGENTS.md'), 'a\n');
+      mkdirSync(resolve(dir, 'docs/tasks'), { recursive: true });
+      assert.match(foundationWarnings(dir).join('\n'), /地基缺：docs\/DECISIONS\.md（/);
+      writeFileSync(resolve(dir, 'docs/DECISIONS.md'), 'y'.repeat(3000));
+      const line = foundationWarnings(dir).join('\n');
+      assert.doesNotMatch(line, /地基缺/); assert.match(line, /DECISIONS 3KB \/ 1KB/);
     });
     const full = repo('full');
     writeFileSync(resolve(full, '.harness.json'), JSON.stringify({ budgets: { agentsLines: 5, decisionsKB: 1, activeCards: 2, cardKB: 1 } }));

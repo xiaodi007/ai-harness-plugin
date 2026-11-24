@@ -101,6 +101,7 @@ const FOUNDATION = [
   ['不报缺文件', "if (missing.length) warnings.push(", 'if (false) warnings.push('],
   ['不查 AGENTS 行数', 'if (lines > budgets.agentsLines)', 'if (false)'],
   ['不查 DECISIONS 体积', 'if (kb > budgets.decisionsKB)', 'if (false)'],
+  ['不认 decisionsFile', 'config.decisionsFile || DEFAULTS.decisionsFile', 'DEFAULTS.decisionsFile'],
   ['done 也算进行中', "if (status === 'active' || status === 'waiting') active++;", 'if (status) active++;'],
   ['本月的也提示归档', 'dated[1] < month', 'dated[1] <= month'],
   ['不报大卡', 'if (big.length) warnings.push(', 'if (false) warnings.push('],
@@ -110,6 +111,8 @@ const FOUNDATION = [
 const INIT = [
   ['覆盖已有文件', 'if (existsSync(path)) { kept.push(target); continue; }', ''],
   ['不沿用已有卡目录', 'cardDir || existingCardDir(root) || CARD_DEFAULT', 'cardDir || CARD_DEFAULT'],
+  ['不沿用已有决策文件', 'existingDecisionsFile(root) || DECISIONS_DEFAULT', 'DECISIONS_DEFAULT'],
+  ['配置不写决策路径', '`"decisionsFile": ${JSON.stringify(decisions)}`', '`"decisionsFile": "${DECISIONS_DEFAULT}"`'],
   ['dry-run 也写', 'if (!dryRun) { mkdirSync', 'if (true) { mkdirSync'],
   ['不提示 CLAUDE.md', "if (!/^@AGENTS\\.md\\s*$/m.test(text)) advice.push(", 'if (false) advice.push('],
   ['不带出熵建议', "if (!dryRun) advice.push(...foundationWarnings(root)", 'if (false) advice.push(...foundationWarnings(root)'],

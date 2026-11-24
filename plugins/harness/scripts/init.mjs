@@ -14,6 +14,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '../../..');
 const TEMPLATES = resolve(HERE, '../templates');
 const CARD_DEFAULT = 'docs/tasks';
+const DECISIONS_DEFAULT = 'DECISIONS.md';
 
 function list(dir, base = dir) {
   return readdirSync(dir).flatMap((name) => {
@@ -36,18 +37,32 @@ export function existingCardDir(root) {
   return null;
 }
 
+// 决策文件：.harness.json 配了 decisionsFile 就用它；否则沿用已有的根目录或 docs/ 下的 DECISIONS.md。
+export function existingDecisionsFile(root) {
+  try {
+    const configured = JSON.parse(readFileSync(resolve(root, '.harness.json'), 'utf8')).decisionsFile;
+    if (configured) return configured;
+  } catch { /* 没有或读不了配置，按文件找。 */ }
+  return ['DECISIONS.md', 'docs/DECISIONS.md'].find((path) => existsSync(resolve(root, path))) ?? null;
+}
+
 // 返回 { created, kept, advice }；dryRun 时不写。
 export function init(root, { cardDir, dryRun = false } = {}) {
   const dir = cardDir || existingCardDir(root) || CARD_DEFAULT;
+  const decisions = existingDecisionsFile(root) || DECISIONS_DEFAULT;
   const created = [];
   const kept = [];
   const advice = [];
   for (const template of list(TEMPLATES)) {
-    const target = template.startsWith('docs/tasks/') ? join(dir, template.slice('docs/tasks/'.length)) : template;
+    const target = template.startsWith('docs/tasks/') ? join(dir, template.slice('docs/tasks/'.length))
+      : template === DECISIONS_DEFAULT ? decisions : template;
     const path = resolve(root, target);
     if (existsSync(path)) { kept.push(target); continue; }
     let text = readFileSync(resolve(TEMPLATES, template), 'utf8');
-    if (template === '.harness.json') text = text.replace(`"cardDir": "${CARD_DEFAULT}"`, `"cardDir": ${JSON.stringify(dir)}`);
+    if (template === '.harness.json') {
+      text = text.replace(`"cardDir": "${CARD_DEFAULT}"`, `"cardDir": ${JSON.stringify(dir)}`)
+        .replace(`"decisionsFile": "${DECISIONS_DEFAULT}"`, `"decisionsFile": ${JSON.stringify(decisions)}`);
+    }
     if (!dryRun) { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, text); }
     created.push(target);
   }
@@ -109,6 +124,16 @@ function selfTest() {
       assert.ok(out.advice.some((line) => /CLAUDE\.md 已存在但没引用/.test(line)), out.advice);
       assert.ok(out.advice.some((line) => /DECISIONS 200KB \/ 100KB/.test(line)), out.advice);
       assert.ok(!out.advice.some((line) => /未接入/.test(line)));
+    });
+    check('存量仓决策在 docs/DECISIONS.md：不在根目录另建，配置写上路径', () => {
+      const root = resolve(tmp, 'docs-decisions');
+      mkdirSync(resolve(root, 'docs'), { recursive: true });
+      assert.equal(spawnSync('git', ['init', '-q'], { cwd: root, env: gitEnv() }).status, 0);
+      writeFileSync(resolve(root, 'docs/DECISIONS.md'), '# 决策\n');
+      const out = init(root);
+      assert.ok(!existsSync(resolve(root, 'DECISIONS.md'))); assert.ok(out.kept.includes('docs/DECISIONS.md'));
+      assert.equal(JSON.parse(readFileSync(resolve(root, '.harness.json'), 'utf8')).decisionsFile, 'docs/DECISIONS.md');
+      assert.ok(!out.advice.some((line) => /地基缺/.test(line)), out.advice);
     });
     check('dry-run 不写盘', () => {
       const root = resolve(tmp, 'dry');
