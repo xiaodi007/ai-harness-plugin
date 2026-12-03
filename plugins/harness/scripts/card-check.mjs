@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 // 任务卡交付校验：卡改成 done 时，必填项（契约、同类扫描、判定、证据等级、类别债节、别重做）不能空着。
+// 卡头「新形态：是」时另必填「被打破的老假设 × 消费点」节且要有填好的表格行（新状态/新来源/新类型/新角色入口的卡用）。
+// 「影响面与同类扫描」支持两种写法：旧卡单字段「同类扫描」继续通过（不回溯报警）；新卡可拆成「同类出口」「依赖方回扫」两条分别校验。
 // 有仓库上下文时（checkCardInRepo）另查：引用的不变量 ID 存在且没有新增第二处实现、[已验证] 引用的回执核对得上。
 // 用法：node card-check.mjs <卡…>（CLI，红了退出 1）；--stop（Stop 钩子，读 stdin JSON）；--self-test。
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, readdirSync, statSync, existsSync, utimesSync } from 'node:fs';
@@ -23,6 +25,9 @@ const RED_GREEN_NA = /^\s*(?:[-*]\s*)?红绿不适用\s*[:：]\s*(\S.*)$/;
 const PLACEHOLDER = /^<[^>]*>$|^(?:…|\.\.\.)$/;
 const MIN_SCAN = 8;
 const STOP_WINDOW_HOURS = 6;
+const TABLE_ROW = /^\s*\|(.+)\|\s*$/;
+const TABLE_SEP = /^\s*\|[\s:|-]+\|\s*$/;
+const NEW_SHAPE = /^是/;
 
 // 去掉代码围栏和 HTML 注释后按「## 标题」分节；节外的行归到 ''。
 export function sections(text) {
@@ -42,6 +47,13 @@ export function sections(text) {
 
 const filled = (value) => Boolean(value) && !PLACEHOLDER.test(value.trim());
 const findSection = (map, word) => [...map.keys()].find((key) => key.includes(word));
+
+// 表格第一行当表头跳过；其余数据行里只要有一个格子不是空/占位就算填好。
+function hasFilledTableRow(lines) {
+  const rows = lines.map((line) => line.match(TABLE_ROW)).filter((m) => m && !TABLE_SEP.test(m[0]));
+  if (rows.length < 2) return false;
+  return rows.slice(1).some((m) => m[1].split('|').some((cell) => filled(cell.trim())));
+}
 function field(map, sectionWord, name) {
   const key = findSection(map, sectionWord);
   if (key === undefined) return undefined;
@@ -77,10 +89,25 @@ export function checkCard(text) {
   for (const name of ['验收剧本', '改什么', '保住什么']) {
     if (!filled(field(map, '契约', name))) problems.push(`契约·${name}`);
   }
-  const scan = field(map, '同类扫描', '同类扫描');
-  if (!filled(scan)) problems.push('同类扫描');
-  else if (/^不适用/.test(scan) && !filled(scan.replace(/^不适用\s*[:：]?\s*/, ''))) problems.push('同类扫描（不适用却没写理由）');
-  else if ([...scan].length < MIN_SCAN) problems.push(`同类扫描（少于 ${MIN_SCAN} 个字）`);
+  const scanField = (name, value) => {
+    if (!filled(value)) return [name];
+    if (/^不适用/.test(value) && !filled(value.replace(/^不适用\s*[:：]?\s*/, ''))) return [`${name}（不适用却没写理由）`];
+    if ([...value].length < MIN_SCAN) return [`${name}（少于 ${MIN_SCAN} 个字）`];
+    return [];
+  };
+  const scanOld = field(map, '同类扫描', '同类扫描');
+  if (scanOld !== undefined) {
+    // 旧卡单字段写法（哪怕没填）：按原判据校验，不回溯要求拆分成新两条。
+    problems.push(...scanField('同类扫描', scanOld));
+  } else {
+    problems.push(...scanField('同类出口', field(map, '同类扫描', '同类出口')));
+    problems.push(...scanField('依赖方回扫', field(map, '同类扫描', '依赖方回扫')));
+  }
+  if (NEW_SHAPE.test((field(map, '', '新形态') ?? '').trim())) {
+    const key = findSection(map, '被打破的老假设');
+    if (key === undefined) problems.push('被打破的老假设 × 消费点（缺这一节：新形态为「是」时必填）');
+    else if (!hasFilledTableRow(map.get(key))) problems.push('被打破的老假设 × 消费点（表格里没有填好的行）');
+  }
   const verdict = field(map, '同类扫描', '判定') ?? '';
   const root = verdict.includes('根因修复');
   const sample = verdict.includes('样例补丁');
@@ -273,8 +300,9 @@ function selfTest() {
     check('模板原样不通过，且列出全部缺项', () => {
       const template = readFileSync(resolve(ROOT, 'plugins/harness/templates/docs/tasks/_模板.md'), 'utf8');
       const problems = checkCard(template);
-      for (const item of ['契约·验收剧本', '契约·改什么', '契约·保住什么', '同类扫描', '判定', '证据', '简报·行为变化', '简报·风险', '交接·别重做']) assert.ok(problems.some((p) => p.startsWith(item)), `${item} 未报：${problems}`);
+      for (const item of ['契约·验收剧本', '契约·改什么', '契约·保住什么', '同类出口', '依赖方回扫', '判定', '证据', '简报·行为变化', '简报·风险', '交接·别重做']) assert.ok(problems.some((p) => p.startsWith(item)), `${item} 未报：${problems}`);
       assert.ok(!problems.some((p) => p.startsWith('类别债')), '模板有类别债节');
+      assert.ok(!problems.some((p) => p.startsWith('被打破的老假设')), '模板「新形态」是占位，不该触发被打破的老假设必填');
     });
     check('契约三项各自判空与占位', () => {
       assert.deepEqual(checkCard(swap('- 验收剧本：点导出得到 CSV；无权限时提示；空表导出只有表头', '- 验收剧本：')), ['契约·验收剧本']);
@@ -287,6 +315,24 @@ function selfTest() {
       assert.deepEqual(checkCard(swap(scan, '- 同类扫描：不适用')), ['同类扫描（不适用却没写理由）']);
       assert.deepEqual(checkCard(swap(scan, '- 同类扫描：已扫无')), [`同类扫描（少于 ${MIN_SCAN} 个字）`]);
       assert.deepEqual(checkCard(swap(scan, '- 同类扫描：不适用：纯新增页面，没有既有同类实现')), []);
+    });
+    check('新卡拆成同类出口／依赖方回扫：两条都填才过，缺一条报一条，旧单字段卡不受影响', () => {
+      const scan = '- 同类扫描：搜了 export、download 两个词，另两处列表页已有同样权限判断';
+      const split = '- 同类出口：另两处列表页已有同样权限判断，无需新增\n- 依赖方回扫：导出改成异步后，旧的同步轮询调用方已确认不受影响';
+      assert.deepEqual(checkCard(swap(scan, split)), []);
+      assert.deepEqual(checkCard(swap(scan, split.replace('- 同类出口：另两处列表页已有同样权限判断，无需新增\n', ''))), ['同类出口']);
+      assert.deepEqual(checkCard(swap(scan, split.replace('- 依赖方回扫：导出改成异步后，旧的同步轮询调用方已确认不受影响', ''))), ['依赖方回扫']);
+      assert.deepEqual(checkCard(swap(scan, '')), ['同类出口', '依赖方回扫']);
+    });
+    check('新形态：是 时必填「被打破的老假设 × 消费点」节，且要有填好的表格行；否或缺省不要求', () => {
+      const withFlag = (extra) => good.replace('- 目标：让用户能导出', `- 目标：让用户能导出\n- 新形态：是${extra}`);
+      assert.deepEqual(checkCard(withFlag('')), ['被打破的老假设 × 消费点（缺这一节：新形态为「是」时必填）']);
+      const emptyTable = withFlag('\n\n## 被打破的老假设 × 消费点\n\n| 老假设 | 消费点 | 处置 |\n| --- | --- | --- |\n| <旧判断> | <file:line> | <处置> |');
+      assert.deepEqual(checkCard(emptyTable), ['被打破的老假设 × 消费点（表格里没有填好的行）']);
+      const filledTable = withFlag('\n\n## 被打破的老假设 × 消费点\n\n| 老假设 | 消费点 | 处置 |\n| --- | --- | --- |\n| 必有工单号 | mailRepair/detail.ts:120 | 改成可空分支，逐处确认 |');
+      assert.deepEqual(checkCard(filledTable), []);
+      assert.deepEqual(checkCard(good.replace('- 目标：让用户能导出', '- 目标：让用户能导出\n- 新形态：否')), []);
+      assert.deepEqual(checkCard(good), []);
     });
     check('判定必须二选一', () => {
       assert.deepEqual(checkCard(swap('- 判定：根因修复', '- 判定：根因修复 或 样例补丁')), ['判定（根因修复 / 样例补丁 二选一）']);
