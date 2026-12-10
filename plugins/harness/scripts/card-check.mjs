@@ -119,15 +119,12 @@ export function checkCard(text) {
   if (!levels.length) problems.push('证据（没有带等级的条目）');
   else if (!levels.includes('已验证') && !levels.includes('未验证')) problems.push('证据（没说验证到哪：要有 [已验证] 或 [未验证]）');
   if (findSection(map, '类别债') === undefined) problems.push('类别债（缺这一节）');
-  for (const name of BRIEF) {
-    if (!filled(field(map, '简报', name))) problems.push(`简报·${name}`);
-  }
   if (!filled(field(map, '交接', '别重做'))) problems.push('交接·别重做');
   return problems;
 }
 
-const BRIEF = ['行为变化', '决定者', '保住', '证据', '风险'];
 const RULE_ID = /\b[A-Z][A-Z0-9]*-\d+\b/g;
+export { EVIDENCE_LINE, FIELD_LINE, RULE_ID, field, filled, findSection };
 
 const commandKey = (receipt) => JSON.stringify([receipt.cmd, receipt.scope?.cwdPath ?? (relative(receipt.root, receipt.cwd) || '.')]);
 
@@ -383,7 +380,7 @@ function selfTest() {
     check('模板原样不通过，且列出全部缺项', () => {
       const template = readFileSync(resolve(ROOT, 'plugins/harness/templates/docs/tasks/_模板.md'), 'utf8');
       const problems = checkCard(template);
-      for (const item of ['契约·验收剧本', '契约·改什么', '契约·保住什么', '同类出口', '依赖方回扫', '判定', '证据', '简报·行为变化', '简报·风险', '交接·别重做']) assert.ok(problems.some((p) => p.startsWith(item)), `${item} 未报：${problems}`);
+      for (const item of ['契约·验收剧本', '契约·改什么', '契约·保住什么', '同类出口', '依赖方回扫', '判定', '证据', '交接·别重做']) assert.ok(problems.some((p) => p.startsWith(item)), `${item} 未报：${problems}`);
       assert.ok(!problems.some((p) => p.startsWith('类别债')), '模板有类别债节');
       assert.ok(!problems.some((p) => p.startsWith('被打破的老假设')), '模板「新形态」是占位，不该触发被打破的老假设必填');
     });
@@ -446,10 +443,15 @@ function selfTest() {
       assert.equal(exemption(good + '\n校验豁免：<理由>'), null);
       assert.equal(exemption(good + '\n<!-- 校验豁免：注释里的不算 -->'), null);
     });
-    check('简报五行各自必填，风险写「无」算填了', () => {
-      assert.deepEqual(checkCard(swap('- 风险：无', '- 风险：')), ['简报·风险']);
-      assert.deepEqual(checkCard(swap('- 行为变化：能导出 CSV 了', '- 行为变化：<用户能感知的变化>')), ['简报·行为变化']);
-      assert.deepEqual(checkCard(swap('## 简报', '## 摘要')), ['简报·行为变化', '简报·决定者', '简报·保住', '简报·证据', '简报·风险']);
+    check('简报可省略或部分覆写，证据、类别债和交接仍单独校验', () => {
+      const without = good.replace(/^## 简报\n[\s\S]*?(?=^## 交接)/m, '');
+      assert.deepEqual(checkCard(without), []);
+      const commentsOnly = without.replace('## 交接', '## 简报（可选覆写）\n<!--\n- 风险：模板示例\n-->\n\n## 交接');
+      assert.deepEqual(checkCard(commentsOnly), []);
+      assert.deepEqual(checkCard(swap('- 风险：无', '- 风险：<>')), []);
+      assert.deepEqual(checkCard(without.replace(/^## 证据\n[\s\S]*?(?=^## 类别债)/m, '')), ['证据（没有带等级的条目）']);
+      assert.deepEqual(checkCard(without.replace('## 类别债', '## 其他')), ['类别债（缺这一节）']);
+      assert.deepEqual(checkCard(without.replace(/^- 别重做：.*\n/m, '')), ['交接·别重做']);
     });
     // 仓库上下文：不变量表、基线和旧版回执放在独立 Git 根。
     const ctx = resolve(tmp, 'ctx');

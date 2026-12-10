@@ -168,12 +168,15 @@ const BRIEFS = [
   ['不按时间过滤', '|| stat.mtimeMs < since) continue;', ') continue;'],
   ['不排序', 'return out.sort((a, b) => b.at - a.at);', 'return out;'],
   ['未接入也报', "if (project.status !== 'configured' || project.cards.status !== 'ready') return 0;\n  const { root, cards } = project;", "if (project.issue || project.cards?.issue) return 0;\n  const { root, cards = { dir: DEFAULT_CARD_DIR } } = project;"],
-  ['缺字段不标', "lines.push(`- ${field}：${b[field] || '⚠ 没写'}`)", "lines.push(`- ${field}：${b[field] || ''}`)"],
+  ['缺证据不标', "evidence.map(evidenceText).join(' · ') || '⚠ 待补证据'", "evidence.map(evidenceText).join(' · ')"],
+  ['忽略人工覆写', 'validOverride(manual?.[name]) ? manual[name] : derived[name]', 'derived[name]'],
+  ['派生证据丢等级', '`[${level}] ${body.trim()}`', 'body.trim()'],
+  ['决定者包含未登记的规则', '[...ids].filter((id) => authorities.get(id)).map(', '[...ids].map('],
   ['标记不生效', 'writeFileSync(path, String(now));', ''],
 ];
 
 CARD.push(
-  ['简报不查', 'for (const name of BRIEF) {', 'for (const name of []) {'],
+  ['重新强制简报', "if (!filled(field(map, '交接', '别重做')))", "if (!findSection(map, '简报')) problems.push('简报');\n  if (!filled(field(map, '交接', '别重做')))"],
   ['不查引用的不变量', 'if (cited.length) problems.push(...checkInvariants(', 'if (false) problems.push(...checkInvariants('],
   ['任意编号都当不变量', ".filter((id) => prefixes.has(id.replace(/-\\d+$/, '')))", ''],
   ['回执不核对', 'problems.push(...verifyReceipt(root, id, { record: records.get(id) }).map(', '[].push(...verifyReceipt(root, id, { record: records.get(id) }).map('],
