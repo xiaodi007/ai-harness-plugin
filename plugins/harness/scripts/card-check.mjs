@@ -11,7 +11,9 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { readInvariants, checkInvariants } from './invariants.mjs';
-import { verifyReceipt, writeReceipt, loadReceipt, RECEIPT_ID } from './receipt.mjs';
+import { verifyReceipt, writeReceipt, readReceipt, RECEIPT_ID } from './receipt.mjs';
+import { bindingWarning, sampleWorktree } from './receipt-fingerprint.mjs';
+import { CARD_FENCE, CARD_HEADING, CARD_STATUS, stripCardComments } from './card-markdown.mjs';
 import { updateBaseline, SYSTEM_FILE } from './invariants.mjs';
 import { resolveProject } from './project-scope.mjs';
 
@@ -19,7 +21,6 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const LEVELS = ['已发现', '已设计', '已落地', '已验证', '未验证'];
 const EVIDENCE_LINE = new RegExp(`^\\s*[-*]\\s*\\[(${LEVELS.join('|')})\\]\\s*(.+)$`);
 const FIELD_LINE = /^\s*[-*]\s*(?:\*\*)?([^：:*]+?)(?:\*\*)?\s*[:：]\s*(.*)$/;
-const STATUS_LINE = /^\s*[-*]\s*状态\s*[:：]\s*(\w+)/;
 const EXEMPT_LINE = /^\s*(?:[-*]\s*)?校验豁免\s*[:：]\s*(\S.*)$/;
 const RED_GREEN_NA = /^\s*(?:[-*]\s*)?红绿不适用\s*[:：]\s*(\S.*)$/;
 // 模板占位：<…> 整段或只有省略号。
@@ -35,11 +36,11 @@ export function sections(text) {
   const out = new Map([['', []]]);
   let current = '';
   let fenced = false;
-  const body = text.replace(/<!--[\s\S]*?-->/g, '');
+  const body = stripCardComments(text);
   for (const line of body.split('\n')) {
-    if (/^\s*(```|~~~)/.test(line)) { fenced = !fenced; continue; }
+    if (CARD_FENCE.test(line)) { fenced = !fenced; continue; }
     if (fenced) continue;
-    const heading = line.match(/^##\s+(.+?)\s*$/);
+    const heading = line.match(CARD_HEADING);
     if (heading) { current = heading[1]; if (!out.has(current)) out.set(current, []); continue; }
     out.get(current).push(line);
   }
@@ -67,7 +68,7 @@ function field(map, sectionWord, name) {
 
 export function cardStatus(text) {
   for (const line of sections(text).get('')) {
-    const match = line.match(STATUS_LINE);
+    const match = line.match(CARD_STATUS);
     if (match) return match[1];
   }
   return null;
@@ -128,41 +129,110 @@ export function checkCard(text) {
 const BRIEF = ['行为变化', '决定者', '保住', '证据', '风险'];
 const RULE_ID = /\b[A-Z][A-Z0-9]*-\d+\b/g;
 
-// 同一条命令：命令行一样，且在仓里同一个子目录下跑。
-const commandKey = (receipt) => JSON.stringify([receipt.cmd, relative(receipt.root ?? '', receipt.cwd ?? '')]);
+const commandKey = (receipt) => JSON.stringify([receipt.cmd, receipt.scope?.cwdPath ?? (relative(receipt.root, receipt.cwd) || '.')]);
 
-// 红-绿：判定为根因修复的卡，证据里要有同一条命令的一对回执——改动前（或回退改动后）--expect-fail 跑红，当前 HEAD（或其祖先）跑绿。
-// 只有「不带这次改动就失败」的测试，才证明它测到了这次修复。写「红绿不适用：理由」跳过。返回问题列表。
-export function redGreen(text, root) {
-  const map = sections(text);
-  if (!(field(map, '同类扫描', '判定') ?? '').includes('根因修复')) return [];
-  for (const lines of map.values()) if (lines.some((line) => filled(line.match(RED_GREEN_NA)?.[1] ?? ''))) return [];
-  const key = findSection(map, '证据');
-  const ids = [...new Set((key === undefined ? [] : map.get(key)).join('\n').match(RECEIPT_ID) ?? [])];
-  const loaded = ids.map((id) => ({ id, receipt: loadReceipt(root, id) })).filter((item) => item.receipt);
-  const reds = loaded.filter((item) => item.receipt.expectFail);
-  const greens = loaded.filter((item) => !item.receipt.expectFail);
-  const hint = '（根因修复要有同一条命令的一对回执：改动前 receipt.mjs --expect-fail 跑红、改完跑绿；跑不了写「红绿不适用：理由」）';
+function referencedReceipts(lines, root) {
+  const ids = new Set(lines.join('\n').match(RECEIPT_ID) ?? []);
+  const project = ids.size ? resolveProject(root) : null;
+  const records = new Map([...ids].map((id) => [id, readReceipt(root, id, project)]));
+  return { project, records };
+}
+
+// 只有同行另有绿候选时，校准回执才走红绿档位。箭头前的缺失或无效文件也能定位为红候选。
+function pairedReds(line, records) {
+  const ids = line.match(RECEIPT_ID) ?? [];
+  const green = ids.some((id) => {
+    const receipt = records.get(id).receipt;
+    return receipt && !receipt.expectFail;
+  });
+  const reds = new Set(green ? ids.filter((id) => records.get(id).receipt?.expectFail) : []);
+  const [before, after] = line.split(/→|->/, 2);
+  const afterIds = after?.match(RECEIPT_ID) ?? [];
+  for (const id of before.match(RECEIPT_ID) ?? []) {
+    const receipt = records.get(id).receipt;
+    if ((!receipt || receipt.expectFail) && !afterIds.includes(id) && afterIds.some((item) => !records.get(item).receipt?.expectFail)) reds.add(id);
+  }
+  return reds;
+}
+
+function receiptTime(value) {
+  const match = typeof value === 'string' && value.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?Z$/);
+  if (!match) return NaN;
+  const time = Date.parse(value);
+  const canonical = `${match[1]}.${(match[2] ?? '').padEnd(3, '0')}Z`;
+  return Number.isFinite(time) && new Date(time).toISOString() === canonical ? time : NaN;
+}
+
+function pairTimes(red, green) {
+  const times = [red.startedAt, red.endedAt, green.startedAt, green.endedAt];
+  if (times.some((time) => time == null || time === '')) return '缺少时间字段（需要红、绿的 startedAt 和 endedAt）';
+  const [redStart, redEnd, greenStart, greenEnd] = times.map(receiptTime);
+  if (![redStart, redEnd, greenStart, greenEnd].every(Number.isFinite) || redEnd < redStart || greenEnd < greenStart) return '时间字段无效';
+  if (greenEnd <= redStart && greenStart < redStart) return '运行倒序（先绿后红）';
+  if (redEnd >= greenStart) return '运行重叠或边界时间相同（无法确认红结束后才开始绿）';
+  return null;
+}
+
+function checkPairs(root, records, paired, redEvidence) {
+  const reds = [...records].filter(([id, { receipt }]) => receipt?.expectFail || paired.has(id));
+  const greens = [...records].filter(([, { receipt }]) => receipt && !receipt.expectFail);
+  const hint = '（需要相同 argv 和项目内执行目录的回执：改前 --expect-fail 跑红、改完跑绿；跑不了写「红绿不适用：理由」）';
   if (!reds.length && !greens.length) return [`红绿：证据里没有回执${hint}`];
   if (!reds.length) return [`红绿：缺改动前跑红的 --expect-fail 回执${hint}`];
   if (!greens.length) return [`红绿：缺改完跑绿的回执${hint}`];
-  const pairs = reds.flatMap((red) => greens.filter((green) => commandKey(green.receipt) === commandKey(red.receipt)).map((green) => [red, green]));
-  if (!pairs.length) return [`红绿：红、绿回执跑的不是同一条命令${hint}`];
   let first = null;
-  for (const [red, green] of pairs) {
-    const problems = [...verifyReceipt(root, red.id, { red: true }), ...verifyReceipt(root, green.id)].map((why) => `红绿·${why}`);
+  for (const [redId, red] of reds) {
+    if (!red.receipt) {
+      first ??= [`红绿·${redId}：${red.issue}`];
+      continue;
+    }
     const r = red.receipt;
-    const g = green.receipt;
-    if (r.head && r.head === g.head && r.dirty === false && g.dirty === false) problems.push(`红绿：${red.id} 与 ${green.id} 跑在同一提交且都没有未提交改动，红不是这次改动造成的（环境或偶发）`);
-    if (!problems.length) return [];
-    first ??= problems;
+    for (const [greenId, green] of greens.filter(([, { receipt }]) => commandKey(receipt) === commandKey(r))) {
+      redEvidence?.add(redId);
+      const g = green.receipt;
+      const problems = [
+        ...verifyReceipt(root, redId, { red: true, record: red }),
+        ...verifyReceipt(root, greenId, { record: green }),
+      ].map((why) => `红绿·${why}`);
+      const timeIssue = pairTimes(r, g);
+      if (timeIssue) problems.push(`红绿：${redId} 与 ${greenId} ${timeIssue}`);
+      if (r.head && r.head === g.head && r.dirty === false && g.dirty === false) problems.push(`红绿：${redId} 与 ${greenId} 跑在同一提交且都没有未提交改动，红不是这次改动造成的（环境或偶发）`);
+      if (!problems.length) return [];
+      first ??= problems;
+    }
   }
-  return first;
+  return first ?? [`红绿：红、绿回执跑的不是同一条命令（argv 或项目内执行目录不同）${hint}`];
+}
+
+function evidenceLines(map) {
+  return map.get(findSection(map, '证据')) ?? [];
+}
+
+function redGreenProblems(map, root, lines, records, redEvidence) {
+  for (const lines of map.values()) if (lines.some((line) => filled(line.match(RED_GREEN_NA)?.[1] ?? ''))) return [];
+  const paired = lines.map((line) => pairedReds(line, records));
+  if ((field(map, '同类扫描', '判定') ?? '').includes('根因修复')) {
+    return checkPairs(root, records, new Set(paired.flatMap((ids) => [...ids])), redEvidence);
+  }
+  // 样例补丁无需配对。主动同行引用一对时，仍按红绿档位核对。
+  return lines.flatMap((line, index) => {
+    const reds = paired[index];
+    if (!reds.size) return [];
+    const ids = line.match(RECEIPT_ID);
+    return checkPairs(root, new Map(ids.map((id) => [id, records.get(id)])), reds, redEvidence);
+  });
+}
+
+export function redGreen(text, root) {
+  const map = sections(text);
+  const lines = evidenceLines(map);
+  const { records } = referencedReceipts(lines, root);
+  return redGreenProblems(map, root, lines, records);
 }
 
 // 内容检查之外，再对着仓库核对：不变量引用、单写者、回执、红绿。mode 取 .harness.json 的 checks.receipts（cite / require / off）。
 // 红绿按 checks.redGreen：require 进问题列表，warn（默认）进 warnings（传了才收），off 不查。
-export function checkCardInRepo(text, root, config = {}, warnings = null) {
+export function checkCardInRepo(text, root, config = {}, warnings = null, samples = new Map()) {
   const problems = checkCard(text);
   if (!root) return problems;
   const map = sections(text);
@@ -174,26 +244,40 @@ export function checkCardInRepo(text, root, config = {}, warnings = null) {
     if (cited.length) problems.push(...checkInvariants(root, cited).problems.map((line) => `不变量·${line}`));
   }
   const mode = config.checks?.receipts ?? 'cite';
+  const redGreenMode = config.checks?.redGreen ?? 'warn';
+  if (mode === 'off' && redGreenMode === 'off') return problems;
+  const lines = evidenceLines(map);
+  const verified = lines.map((line) => line.match(EVIDENCE_LINE)).filter((m) => m && m[1] === '已验证' && filled(m[2])).map((m) => m[2]);
+  const { project, records } = referencedReceipts(redGreenMode === 'off' ? verified : lines, root);
+  const evidenceIds = new Set(verified.join('\n').match(RECEIPT_ID) ?? []);
   if (mode !== 'off') {
-    const key = findSection(map, '证据');
-    const verified = key === undefined ? [] : map.get(key).map((line) => line.match(EVIDENCE_LINE)).filter((m) => m && m[1] === '已验证' && filled(m[2])).map((m) => m[2]);
     for (const line of verified) {
       const ids = line.match(RECEIPT_ID) ?? [];
       if (!ids.length && mode === 'require' && !/人工\s*[:：]/.test(line)) problems.push(`回执（[已验证] 没引用回执，也没写「人工：」：${line.slice(0, 30)}）`);
-      // 同一行里写成红绿一对的校准回执当「改动前跑红」核对，不按「校准回执不能当证据」报。
-      const greens = ids.map((id) => loadReceipt(root, id)).filter((r) => r && !r.expectFail).map(commandKey);
+      const reds = pairedReds(line, records);
       for (const id of ids) {
-        const own = loadReceipt(root, id);
-        const red = Boolean(own?.expectFail) && greens.includes(commandKey(own));
-        problems.push(...verifyReceipt(root, id, { red }).map((why) => `回执·${why}`));
+        if (reds.has(id)) continue;
+        problems.push(...verifyReceipt(root, id, { record: records.get(id) }).map((why) => `回执·${why}`));
       }
     }
   }
-  const redGreenMode = config.checks?.redGreen ?? 'warn';
   if (redGreenMode !== 'off') {
-    const found = redGreen(text, root);
+    const found = redGreenProblems(map, root, lines, records, evidenceIds);
     if (redGreenMode === 'require') problems.push(...found);
     else if (warnings) warnings.push(...found);
+  }
+  if (mode !== 'off' && warnings) {
+    // 一次手动校验或 Stop 中，各卡共享同一配置根的现状采样。
+    const current = () => {
+      if (!samples.has(root)) samples.set(root, sampleWorktree(project));
+      return samples.get(root);
+    };
+    for (const id of evidenceIds) {
+      const { receipt } = records.get(id);
+      if (!receipt) continue;
+      const note = bindingWarning(receipt, current);
+      if (note) warnings.push(`回执·${id}：${note}`);
+    }
   }
   return problems;
 }
@@ -237,29 +321,46 @@ export function stopDecision(input, now = Date.now()) {
   const dir = cards.dir;
   const failing = [];
   const notes = [];
+  const samples = new Map();
   for (const path of recentDoneCards(root, dir, now)) {
     const text = readFileSync(path, 'utf8');
     if (exemption(text)) continue;
     const warnings = [];
-    const problems = checkCardInRepo(text, root, config, warnings);
-    if (problems.length) failing.push({ path, card: relative(root, path), problems });
-    else if (warnings.length) notes.push({ path, card: relative(root, path), warnings });
+    const problems = checkCardInRepo(text, root, config, warnings, samples);
+    const card = relative(root, path);
+    if (problems.length) failing.push({ path, card, problems });
+    notes.push({ path, card, warnings });
   }
   const state = loadState(input.session_id);
-  // 只提示不拦的（红绿 warn）：同一张卡每会话提示一次，免得每轮 Stop 都响。
-  const freshNotes = notes.filter(({ path }) => !(state.warned ?? []).includes(path));
-  if (!failing.length) {
-    if (!freshNotes.length) return null;
-    saveState(input.session_id, { ...state, warned: [...(state.warned ?? []), ...freshNotes.map(({ path }) => path)] });
-    return { systemMessage: `harness 交付提示（不拦）：${freshNotes.map(({ card, warnings }) => `${card}：${warnings.join('、')}`).join('；')}` };
-  }
-  const describe = failing.map(({ card, problems }) => `${card}：缺 ${problems.join('、')}`).join('\n');
+  const warned = new Map(Object.entries(Array.isArray(state.warned) ? {} : (state.warned ?? {})));
+  let warningChanged = false;
+  const freshNotes = notes.filter(({ path, warnings }) => {
+    const signature = warnings.length ? JSON.stringify([...new Set(warnings)].sort()) : undefined;
+    if (signature === warned.get(path)) return false;
+    warningChanged = true;
+    if (signature) warned.set(path, signature);
+    else warned.delete(path);
+    return Boolean(signature);
+  });
+  const notice = freshNotes.length
+    ? `harness 交付提示（不拦）：${freshNotes.map(({ card, warnings }) => `${card}：${warnings.join('、')}`).join('；')}`
+    : null;
   const fresh = failing.filter(({ path }) => !state.blocked.includes(path));
-  if (mode === 'block' && !input.stop_hook_active && fresh.length) {
-    saveState(input.session_id, { ...state, blocked: [...state.blocked, ...fresh.map(({ path }) => path)] });
-    return { decision: 'block', reason: `任务卡改成 done，但交付校验没过（harness，每张卡只拦一次）：\n${describe}\n必填项补全；不变量新命中改去调权威实现或在例外列登记；回执对不上就重跑 receipt。确实不适用就在卡里写一行「校验豁免：理由」。模板见 ${dir}/_模板.md。` };
+  const block = mode === 'block' && !input.stop_hook_active && fresh.length > 0;
+  if (warningChanged || block) {
+    const blocked = block ? [...state.blocked, ...fresh.map(({ path }) => path)] : state.blocked;
+    saveState(input.session_id, { ...state, blocked, warned: Object.fromEntries(warned) });
   }
-  return { systemMessage: `harness 交付校验：${describe.replace(/\n/g, '；')}` };
+  if (!failing.length) return notice ? { systemMessage: notice } : null;
+  const describe = failing.map(({ card, problems }) => `${card}：缺 ${problems.join('、')}`).join('\n');
+  if (block) {
+    return {
+      decision: 'block',
+      reason: `任务卡改成 done，但交付校验没过（harness，每张卡只拦一次）：\n${describe}\n必填项补全；不变量新命中改去调权威实现或在例外列登记；回执对不上就重跑 receipt。确实不适用就在卡里写一行「校验豁免：理由」。模板见 ${dir}/_模板.md。`,
+      ...(notice ? { systemMessage: notice } : {}),
+    };
+  }
+  return { systemMessage: [`harness 交付校验：${describe.replace(/\n/g, '；')}`, notice].filter(Boolean).join('\n') };
 }
 
 function selfTest() {
@@ -350,10 +451,11 @@ function selfTest() {
       assert.deepEqual(checkCard(swap('- 行为变化：能导出 CSV 了', '- 行为变化：<用户能感知的变化>')), ['简报·行为变化']);
       assert.deepEqual(checkCard(swap('## 简报', '## 摘要')), ['简报·行为变化', '简报·决定者', '简报·保住', '简报·证据', '简报·风险']);
     });
-    // 仓库上下文：不变量表 + 基线 + 回执，都在临时目录里，不需要 git。
+    // 仓库上下文：不变量表、基线和旧版回执放在独立 Git 根。
     const ctx = resolve(tmp, 'ctx');
     mkdirSync(resolve(ctx, 'src'), { recursive: true });
     mkdirSync(resolve(ctx, 'docs'), { recursive: true });
+    assert.equal(spawnSync('git', ['init', '-q'], { cwd: ctx }).status, 0);
     writeFileSync(resolve(ctx, 'src/stage.py'), 'def stage(o):\n    return o.status == "voided"\n');
     writeFileSync(resolve(ctx, SYSTEM_FILE), '## 不变量\n\n| ID | 业务含义 | 权威实现 | 指纹 | 消费者怎么查 | 联动测试 | 例外与到期 |\n|---|---|---|---|---|---|---|\n| INV-01 | 作废不算通过 | src/stage.py#stage | `status == \\"voided\\"` | — | — | — |\n');
     updateBaseline(ctx);
@@ -369,7 +471,7 @@ function selfTest() {
       rmSync(resolve(ctx, 'src/copy.py'));
     });
     const evidence = '- [已验证] 无权限提示 —— pnpm test exit 0，12 用例 0 skip';
-    const receipt = (id, extra = {}) => writeReceipt(ctx, { id, exit: 0, counts: { passed: 3, failed: 0, skipped: 0 }, anomalies: [], head: null, ...extra });
+    const receipt = (id, extra = {}) => writeReceipt(ctx, { id, cmd: ['pytest'], cwd: ctx, root: ctx, exit: 0, counts: { passed: 3, failed: 0, skipped: 0 }, anomalies: [], head: null, ...extra });
     check('回执 cite：引用了就核对，存在且通过就过，找不到、失败、异常都红；没引用不管', () => {
       receipt('R-1108-1530-a3f');
       receipt('R-1108-1531-bad', { exit: 2 });
@@ -388,14 +490,21 @@ function selfTest() {
       assert.deepEqual(checkCardInRepo(swap(evidence, '- [已验证] x —— 回执 R-1108-1530-a3f'), ctx, strict), []);
       assert.deepEqual(checkCardInRepo(swap(evidence, '- [已验证] x —— 回执 R-1108-1599-fff'), ctx, { checks: { receipts: 'off' } }), []);
     });
-    // 红绿：回执直接写进 ctx（不是 git 仓，HEAD 祖先不查），cmd、cwd 决定是不是同一条命令。
-    const rg = (id, extra = {}) => writeReceipt(ctx, { id, cmd: ['pytest', 'tests/test_x.py'], cwd: ctx, root: ctx, exit: 0, counts: { passed: 3, failed: 0, skipped: 0 }, anomalies: [], head: null, expectFail: false, ...extra });
+    // 红绿：临时仓没有 HEAD，由 cmd、cwd 和时间字段核对配对。
+    const rg = (id, extra = {}) => writeReceipt(ctx, { id, cmd: ['pytest', 'tests/test_x.py'], cwd: ctx, root: ctx, exit: 0, counts: { passed: 3, failed: 0, skipped: 0 }, anomalies: [], head: null, expectFail: false,
+      startedAt: extra.expectFail ? '2026-11-09T09:00:00Z' : '2026-11-09T09:10:00Z',
+      endedAt: extra.expectFail ? '2026-11-09T09:00:01Z' : '2026-11-09T09:10:01Z', ...extra });
     rg('R-1109-0900-0a1', { expectFail: true, exit: 1, counts: { passed: 2, failed: 1, skipped: 0 } });
     rg('R-1109-0910-0b1');
     rg('R-1109-0920-0c1', { cmd: ['pytest'] });
     rg('R-1109-0930-0d1', { expectFail: true, exit: 0 });
     rg('R-1109-0940-0e1', { expectFail: true, exit: 1, counts: { passed: 2, failed: 1, skipped: 0 }, head: 'a'.repeat(40), dirty: false });
     rg('R-1109-0950-0f1', { head: 'a'.repeat(40), dirty: false });
+    rg('R-1109-0901-0ab', { startedAt: '2026-11-09T08:00:00Z', endedAt: '2026-11-09T08:00:01Z' });
+    rg('R-1109-0902-0ac', { startedAt: '2026-11-09T09:00:00Z' });
+    rg('R-1109-0903-0ad', { startedAt: undefined });
+    rg('R-1109-0904-0ae', { startedAt: 'invalid' });
+    rg('R-1109-0905-0af', { cwd: resolve(ctx, 'src') });
     const cite = (line) => swap(evidence, `- [已验证] 修好了 —— ${line}`);
     check('红绿：只管根因修复；没回执、只有绿、只有红、命令不同都报', () => {
       assert.deepEqual(redGreen(swap('- 判定：根因修复', '- 判定：样例补丁，类别债已登记'), ctx), []);
@@ -412,6 +521,14 @@ function selfTest() {
       assert.deepEqual(redGreen(good + '\n红绿不适用：只改了文案，没有能跑的测试', ctx), []);
       assert.match(redGreen(good + '\n红绿不适用：<理由>', ctx).join(), /证据里没有回执/);
     });
+    check('红绿：倒序、重叠、缺失或无效时间、项目内执行目录不同分别报', () => {
+      const pair = (id) => redGreen(cite(`R-1109-0900-0a1 → ${id}`), ctx).join();
+      assert.match(pair('R-1109-0901-0ab'), /倒序/);
+      assert.match(pair('R-1109-0902-0ac'), /重叠/);
+      assert.match(pair('R-1109-0903-0ad'), /缺少时间字段/);
+      assert.match(pair('R-1109-0904-0ae'), /时间字段无效/);
+      assert.match(pair('R-1109-0905-0af'), /项目内执行目录不同/);
+    });
     check('红绿模式：默认 warn 只进提示；require 进缺项；off 不查', () => {
       const warnings = [];
       assert.deepEqual(checkCardInRepo(good, ctx, {}, warnings), []);
@@ -423,7 +540,9 @@ function selfTest() {
     check('[已验证] 同一行写成红绿一对时，红的那张不按校准回执报；单独引用照报', () => {
       assert.deepEqual(checkCardInRepo(cite('红 R-1109-0900-0a1 → 绿 R-1109-0910-0b1'), ctx, { checks: { redGreen: 'require' } }), []);
       assert.match(checkCardInRepo(cite('回执 R-1109-0900-0a1'), ctx).join(), /校准回执/);
-      assert.match(checkCardInRepo(cite('红 R-1109-0930-0d1 → 绿 R-1109-0910-0b1'), ctx).join(), /回执·R-1109-0930-0d1：预期失败却退出 0/);
+      const warnings = [];
+      assert.deepEqual(checkCardInRepo(cite('红 R-1109-0930-0d1 → 绿 R-1109-0910-0b1'), ctx, {}, warnings), []);
+      assert.match(warnings.join(), /红绿·R-1109-0930-0d1：预期失败却退出 0/);
     });
     // Stop 钩子：在临时目录里搭仓（不需要 git，退回 cwd）。
     const repo = resolve(tmp, 'repo');
@@ -529,6 +648,7 @@ if (self && process.argv.includes('--self-test')) {
   const files = process.argv.slice(2).filter((arg) => !arg.startsWith('--'));
   if (!files.length) { console.error('用法：node card-check.mjs <任务卡.md…> | --stop | --self-test'); process.exit(2); }
   let red = false;
+  const samples = new Map();
   for (const file of files) {
     const text = readFileSync(file, 'utf8');
     const why = exemption(text);
@@ -536,7 +656,7 @@ if (self && process.argv.includes('--self-test')) {
     const warnings = [];
     if (project.status === 'invalid') warnings.push(project.issue);
     const problems = why ? [] : project.status === 'configured'
-      ? checkCardInRepo(text, project.root, project.config, warnings) : checkCard(text);
+      ? checkCardInRepo(text, project.root, project.config, warnings, samples) : checkCard(text);
     if (problems.length) red = true;
     console.log(problems.length ? `✗ ${file}：缺 ${problems.join('、')}` : `✓ ${file}${why ? `（豁免：${why}）` : ''}`);
     for (const line of warnings) console.log(`  ⚠ ${line}（只提示，不算红）`);

@@ -1,0 +1,332 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const plugin = resolve(root, 'plugins/harness');
+const scripts = resolve(plugin, 'scripts');
+const stopHook = JSON.parse(readFileSync(resolve(plugin, 'hooks/hooks.json'), 'utf8')).hooks.Stop[0].hooks[0];
+const tmp = realpathSync(mkdtempSync(resolve(process.env.TMPDIR ?? root, '.harness-回执契约-')));
+const env = {
+  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
+  GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', TMPDIR: tmp, CLAUDE_PLUGIN_ROOT: plugin,
+};
+const repo = resolve(tmp, 'repo');
+const alphaPath = 'apps/alpha';
+const alpha = resolve(repo, alphaPath);
+const deep = resolve(alpha, 'src/tools');
+const beta = resolve(repo, 'apps/beta');
+const card = (project) => resolve(project, 'work/cards/evidence.md');
+const receiptPath = (project, id) => resolve(project, '.harness/receipts', id + '.json');
+const json = (path) => JSON.parse(readFileSync(path, 'utf8'));
+const put = (path, value) => writeFileSync(path, JSON.stringify(value) + '\n');
+const config = (project, redGreen, receipts = 'cite') => put(resolve(project, '.harness.json'), {
+  cardDir: 'work/cards', checks: { cardOnDone: 'block', redGreen, receipts },
+});
+const receiptArgs = (source) => [process.execPath, '--input-type=module', '-e', source];
+const exec = (cwd, bin, args, input) => {
+  const result = spawnSync(bin, args, { cwd, input, env, encoding: 'utf8', timeout: 10_000 });
+  assert.ifError(result.error);
+  return result;
+};
+const git = (cwd, ...args) => {
+  const result = exec(cwd, 'git', args);
+  assert.equal(result.status, 0, result.stderr);
+};
+const cli = (cwd, script, args) => exec(cwd, process.execPath, [resolve(scripts, script), ...args]);
+function run(cwd, owner, argv, flags = [], expectedExit = 0) {
+  const result = cli(cwd, 'receipt.mjs', [...flags, '--', ...argv]);
+  assert.equal(result.status, expectedExit, result.stderr || result.stdout);
+  const id = result.stdout.match(/^回执 (R-\S+):/m)?.[1];
+  assert.ok(id, result.stdout);
+  const path = receiptPath(owner, id);
+  assert.ok(existsSync(path), '应写入所选配置根 ' + path);
+  return json(path);
+}
+function cite(project, ...ids) {
+  writeFileSync(card(project), `# 回执验收
+
+- 状态：done
+
+## 契约
+
+- 验收剧本：使用回执验证检查
+- 改什么：执行回执的范围
+- 保住什么：旧版根仓证据
+
+## 影响面与同类扫描
+
+- 同类出口：手动校验与收尾校验
+- 依赖方回扫：最近配置和任务卡目录
+- 判定：根因修复
+
+## 证据
+
+- [已验证] 红绿检查 —— ${ids.join(' → ')}
+
+## 类别债
+
+无
+
+## 简报
+
+- 行为变化：回执按项目隔离
+- 决定者：最近有效配置
+- 保住：根仓旧回执
+- 证据：回执与命令输出
+- 风险：跨范围引用报错
+
+## 交接
+
+- 别重做：无需复制同级项目回执
+`);
+}
+function manual(project, expectedExit = 0) {
+  const result = cli(repo, 'card-check.mjs', [card(project)]);
+  assert.equal(result.status, expectedExit, result.stderr || result.stdout);
+  return result.stdout;
+}
+let session = 0;
+function stop(cwd, session_id = 'receipt-' + ++session) {
+  const result = exec(repo, 'sh', ['-c', stopHook.command], JSON.stringify({ cwd, session_id }));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  return result.stdout ? JSON.parse(result.stdout) : null;
+}
+function copyReceipt(receipt, from, to) {
+  const target = receiptPath(to, receipt.id);
+  mkdirSync(dirname(target), { recursive: true });
+  copyFileSync(receiptPath(from, receipt.id), target);
+}
+
+try {
+  for (const project of [repo, alpha, beta]) {
+    mkdirSync(dirname(card(project)), { recursive: true });
+    config(project, 'off');
+  }
+  mkdirSync(deep, { recursive: true });
+  const marker = resolve(alpha, 'stage');
+  writeFileSync(marker, 'initial');
+  git(repo, 'init', '-q');
+  git(repo, 'add', '.');
+  git(repo, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'initial');
+
+  const plain = receiptArgs('console.log(process.cwd())');
+  const nested = run(deep, alpha, plain);
+  assert.deepEqual(nested.scope, { version: 1, configRoot: alpha, gitRoot: repo, projectPath: alphaPath, cwdPath: 'src/tools' });
+  assert.ok(!existsSync(receiptPath(repo, nested.id)));
+  cite(alpha, nested.id);
+  manual(alpha);
+  assert.equal(stop(deep), null);
+  const explicit = run(repo, alpha, plain, ['--root', alphaPath]);
+  assert.equal(explicit.scope.cwdPath, '.');
+  assert.equal(explicit.cwd, alpha);
+  assert.equal(explicit.tail.trim(), alpha);
+  cite(alpha, explicit.id);
+  manual(alpha);
+  assert.equal(stop(deep), null);
+  symlinkSync(beta, resolve(repo, 'apps/alias'));
+  for (const invalid of ['apps', 'apps/alpha/src', 'apps/absent', 'apps/alias']) {
+    const result = cli(repo, 'receipt.mjs', ['--root', invalid, '--', ...plain]);
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /项目范围读不了|实际项目配置根/);
+  }
+  console.log('  ✓ 子项目与 Git 根显式 --root、无效范围、手动校验和 Stop');
+
+  cite(beta, explicit.id);
+  assert.match(manual(beta, 1), /找不到回执.*当前工作树本地/);
+  copyReceipt(explicit, alpha, beta);
+  assert.match(manual(beta, 1), /回执项目归属不符/);
+  assert.match(stop(beta).reason, /回执项目归属不符/);
+  writeFileSync(receiptPath(beta, explicit.id), '{broken');
+  assert.match(manual(beta, 1), /回执格式无效/);
+  put(receiptPath(beta, explicit.id), { id: explicit.id, exit: 0 });
+  assert.match(manual(beta, 1), /回执格式无效/);
+  console.log('  ✓ 同级引用、手工复制、损坏和字段缺失诊断');
+
+  const atRoot = run(repo, repo, plain);
+  const { scope, outcome, exitCode, errorCode, binding, ...legacy } = atRoot;
+  put(receiptPath(repo, legacy.id), legacy);
+  cite(repo, legacy.id);
+  assert.match(manual(repo), /历史回执未绑定/);
+  assert.match(stop(repo).systemMessage, /历史回执未绑定/);
+  put(receiptPath(repo, legacy.id), { ...legacy, cwd: alpha });
+  assert.match(manual(repo, 1), /回执项目归属不符/);
+  put(receiptPath(repo, legacy.id), legacy);
+  const worktree = resolve(tmp, 'linked');
+  git(repo, 'worktree', 'add', '-q', '--detach', worktree);
+  const otherAlpha = resolve(worktree, alphaPath);
+  mkdirSync(dirname(card(otherAlpha)), { recursive: true });
+  cite(otherAlpha, explicit.id);
+  assert.match(manual(otherAlpha, 1), /找不到回执.*当前工作树本地/);
+  copyReceipt(explicit, alpha, otherAlpha);
+  assert.match(manual(otherAlpha, 1), /回执项目归属不符/);
+  console.log('  ✓ 根仓旧回执、旧子项目串用、linked worktree 本地缺文件与复制');
+
+  const runAlpha = (argv, flags, code) => run(deep, alpha, argv, flags, code);
+  const ordinaryExit = runAlpha(['sh', '-c', 'exit 3'], [], 3);
+  assert.equal(ordinaryExit.exitCode, 3);
+  assert.equal(ordinaryExit.outcome, 'unresolved');
+  const ordinary127 = runAlpha(['sh', '-c', 'exit 127'], ['--expect-fail']);
+  assert.equal(ordinary127.outcome, 'unresolved');
+  const fault = runAlpha(['harness-fixture-missing-command'], ['--expect-fail', '--result-summary']);
+  assert.equal(fault.exit, 127);
+  assert.equal(fault.exitCode, null);
+  assert.equal(fault.errorCode, 'ENOENT');
+  assert.equal(fault.outcome, 'execution-fault');
+  const signal = runAlpha(receiptArgs(`import { writeSync } from 'node:fs';
+    writeSync(1, 'HARNESS_RESULT {"version":1,"exit":1,"passed":0,"failed":1,"skipped":0}\\n');
+    process.kill(process.pid, 'SIGTERM');`), ['--expect-fail', '--result-summary']);
+  assert.equal(signal.signal, 'SIGTERM');
+  assert.equal(signal.exit, 128);
+  assert.equal(signal.exitCode, null);
+  assert.equal(signal.outcome, 'execution-fault');
+  assert.deepEqual(signal.resultSummary, { status: 'ignored' });
+  assert.equal(signal.counts, null);
+  const unexpected = runAlpha(['sh', '-c', 'exit 0'], ['--expect-fail'], 1);
+  assert.equal(unexpected.exit, 0);
+  console.log('  ✓ 普通非零、启动失败、信号优先级及原始与 CLI 退出码');
+
+  const summary = (exit, failed) => 'HARNESS_RESULT ' + JSON.stringify({ version: 1, exit, passed: Number(!failed), failed, skipped: 0 });
+  const emit = (stdout, stderr, exit) => receiptArgs(`console.log(${JSON.stringify(stdout)}); console.error(${JSON.stringify(stderr)}); process.exitCode = ${exit}`);
+  const results = ['--expect-fail', '--result-summary'];
+  const redSummary = summary(1, 1);
+  const disabled = runAlpha(emit(redSummary, '', 1), ['--expect-fail']);
+  assert.equal(disabled.outcome, 'unresolved');
+  const valid = runAlpha(emit('', redSummary, 1), results);
+  assert.equal(valid.outcome, 'check-failed');
+  assert.equal(valid.counts.parser, 'result-v1');
+  assert.equal(valid.counts.failed, 1);
+  for (const [lines, issue] of [
+    [[redSummary, redSummary], /重复/],
+    [['HARNESS_RESULT {broken', ''], /格式无效/],
+    [[redSummary.replace('"version":1', '"version":2'), ''], /格式无效/],
+    [[redSummary.replace('"failed":1', '"failed":-1'), ''], /格式无效/],
+    [[redSummary.replace('"failed":1,', ''), ''], /格式无效/],
+    [[summary(2, 1), ''], /退出码矛盾/],
+    [[summary(1, 0), ''], /退出码矛盾/],
+  ]) {
+    const invalid = runAlpha(emit(...lines, 1), results);
+    assert.equal(invalid.outcome, 'unresolved');
+    assert.equal(invalid.counts, null);
+    assert.match(invalid.resultSummary.issue, issue);
+  }
+  const missing = runAlpha(emit('', '', 1), results);
+  assert.equal(missing.resultSummary.status, 'missing');
+  assert.equal(missing.outcome, 'unresolved');
+  console.log('  ✓ 通用结果摘要合法、未启用、缺失、重复、格式及退出码矛盾');
+
+  const custom = receiptArgs(`import { readFileSync } from 'node:fs';
+    const stage = readFileSync('../../stage', 'utf8');
+    process.exitCode = stage === 'green' ? 0 : 1;
+    if (stage !== 'unknown') console.log(process.exitCode ? ${JSON.stringify(redSummary)} : ${JSON.stringify(summary(0, 0))});`);
+  writeFileSync(marker, 'unknown');
+  const noEvidence = runAlpha(custom, results);
+  writeFileSync(marker, 'red');
+  const red = runAlpha(custom, results);
+  writeFileSync(marker, 'green');
+  config(alpha, 'require');
+  const green = runAlpha(custom, ['--result-summary']);
+  cite(alpha, red.id, green.id);
+  assert.doesNotMatch(manual(alpha), /红绿/);
+  assert.equal(stop(deep), null);
+
+  cite(alpha, noEvidence.id, green.id);
+  const warnSession = 'ordinary-warn';
+  config(alpha, 'warn');
+  assert.match(manual(alpha), /⚠.*缺少可核对的失败证据/);
+  assert.match(stop(deep, warnSession).systemMessage, /缺少可核对的失败证据/);
+  assert.equal(stop(deep, warnSession), null);
+  config(alpha, 'require');
+  assert.match(manual(alpha, 1), /缺 .*缺少可核对的失败证据/);
+  assert.match(stop(deep).reason, /缺少可核对的失败证据/);
+  config(alpha, 'off');
+  assert.doesNotMatch(manual(alpha), /红绿/);
+  assert.match(stop(deep).systemMessage, /回执已过期/);
+  cite(alpha, red.id);
+  assert.match(manual(alpha, 1), /校准回执/);
+  assert.equal(stop(deep).decision, 'block');
+  cite(alpha, red.id, ordinaryExit.id);
+  assert.match(manual(alpha, 1), /退出码 3，不是通过/);
+  config(alpha, 'off', 'off');
+  manual(alpha);
+  assert.equal(stop(deep), null);
+  console.log('  ✓ 同行失败证据的 Stop 与 CLI 档位、孤立红和普通绿检查');
+
+  config(alpha, 'warn');
+  cite(alpha, 'R-0101-0000-fff', green.id);
+  assert.match(manual(alpha), /⚠.*找不到回执/);
+  assert.match(stop(deep).systemMessage, /找不到回执/);
+  config(alpha, 'require');
+  assert.match(stop(deep).reason, /找不到回执/);
+  config(alpha, 'off');
+  const offNotice = stop(deep);
+  assert.match(offNotice.systemMessage, /回执已过期/);
+  assert.doesNotMatch(offNotice.systemMessage, /找不到回执/);
+  cite(alpha, 'R-0101-0000-fff');
+  assert.match(manual(alpha, 1), /找不到回执/);
+
+  config(alpha, 'require');
+  cite(alpha, red.id, green.id);
+  for (const [override, issue] of [
+    [{ startedAt: '2030-01-01T00:00:00Z', endedAt: '2030-01-01T00:00:01Z' }, /倒序/],
+    [{ endedAt: green.endedAt }, /重叠/],
+    [{ endedAt: undefined }, /缺少时间字段/],
+    [{ endedAt: 'invalid' }, /时间字段无效/],
+  ]) {
+    put(receiptPath(alpha, red.id), { ...red, ...override });
+    assert.match(manual(alpha, 1), issue);
+    assert.match(stop(deep).reason, issue);
+  }
+  console.log('  ✓ 缺红文件、红绿倒序、重叠、缺时间和坏时间');
+
+  config(alpha, 'warn');
+  const stable = runAlpha(plain);
+  cite(alpha, stable.id);
+  const notices = 'freshness-review';
+  assert.match(stop(deep, notices).systemMessage, /缺改动前跑红/);
+  writeFileSync(marker, 'new input for Stop');
+  const staleAfterWarn = stop(deep, notices);
+  assert.match(staleAfterWarn?.systemMessage ?? '', /回执已过期/);
+  assert.equal(stop(deep, notices), null);
+
+  config(alpha, 'off');
+  const fresh = runAlpha(plain);
+  cite(alpha, fresh.id);
+  const failingCard = resolve(dirname(card(alpha)), 'hard-missing.md');
+  writeFileSync(failingCard, '# Block fixture\n\n- 状态：done\n');
+  const mixed = 'mixed-stop-notices';
+  assert.equal(stop(deep, mixed).decision, 'block');
+  writeFileSync(marker, 'another input for Stop');
+  const combined = stop(deep, mixed);
+  assert.equal(combined.decision, undefined);
+  assert.match(combined.systemMessage, /hard-missing\.md/);
+  assert.match(combined.systemMessage, /回执已过期/);
+  assert.doesNotMatch(stop(deep, mixed).systemMessage, /回执已过期/);
+  const blocking = stop(deep, 'block-and-notice');
+  assert.equal(blocking.decision, 'block');
+  assert.match(blocking.reason, /hard-missing\.md/);
+  assert.match(blocking.systemMessage, /回执已过期/);
+  rmSync(failingCard);
+  console.log('  ✓ Stop 同会话显示变化后的提示，且硬缺项和时效提示可以并列');
+
+  config(alpha, 'require');
+  put(receiptPath(alpha, red.id), { ...red, binding: { ...red.binding, status: 'changed', paths: ['changed-while-red'] } });
+  cite(alpha, red.id, green.id);
+  writeFileSync(card(alpha), readFileSync(card(alpha), 'utf8').replace(
+    `- [已验证] 红绿检查 —— ${red.id} → ${green.id}`,
+    `- [已发现] 改前复现 ${red.id}\n- [已验证] 改后通过 ${green.id}`,
+  ));
+  assert.match(manual(alpha), /运行期间输入变化.*changed-while-red/);
+  assert.match(stop(deep).systemMessage, /运行期间输入变化.*changed-while-red/);
+  config(alpha, 'off');
+  assert.doesNotMatch(manual(alpha), /changed-while-red/);
+  console.log('  ✓ 参与配对的 [已发现] 红回执也提示运行期变化');
+
+  console.log('回执契约：9 组通过');
+} finally {
+  rmSync(tmp, { recursive: true, force: true });
+}

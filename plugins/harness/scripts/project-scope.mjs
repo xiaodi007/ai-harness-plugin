@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 export const DEFAULT_CARD_DIR = 'docs/tasks';
 export const LEGACY_CARD_DIRS = ['docs/协作/任务', DEFAULT_CARD_DIR, 'tasks'];
 
-function inside(root, path) {
+export function inside(root, path) {
   const rel = relative(root, path);
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }

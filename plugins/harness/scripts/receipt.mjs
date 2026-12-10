@@ -1,18 +1,26 @@
 #!/usr/bin/env node
 // 可信执行回执：由本脚本自己起子进程、拿真实退出码、解析通过/失败/跳过数，写进 .harness/receipts/ 并打印一行可贴进任务卡的摘要。
-// 用法：node receipt.mjs [--expect-fail] -- <命令…>；退出码透传（--expect-fail 时反转）。verifyReceipt 供 card-check 核对引用。
-import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
+// 退出码透传（--expect-fail 时反转）。verifyReceipt 供 card-check 核对引用。
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, existsSync, lstatSync, realpathSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import { inside, resolveProject } from './project-scope.mjs';
+import { bindingSummary, bindWorktree, sampleWorktree } from './receipt-fingerprint.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 export const RECEIPT_DIR = '.harness/receipts';
 export const RECEIPT_ID = /\bR-\d{4}-\d{4}-[0-9a-f]{3}\b/g;
 const KEEP = 8 * 1024 * 1024;
 const TAIL = 4096;
+const RESULT_PREFIX = 'HARNESS_RESULT ';
+const RESULT_LIMIT = 4096;
+const countFields = ['passed', 'failed', 'skipped'];
+const nonnegativeInteger = (value) => Number.isSafeInteger(value) && value >= 0;
+const localPath = (root, path) => relative(root, path) || '.';
 
 const gitEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))), GIT_OPTIONAL_LOCKS: '0' });
 const git = (cwd, args) => spawnSync('git', args, { cwd, encoding: 'utf8', env: gitEnv() });
@@ -70,6 +78,64 @@ export function anomalies(exit, counts, output) {
   return out;
 }
 
+// 两个流分别按行处理。重复摘要即使已被正文缓冲淘汰，也会被发现。
+function summaryReader() {
+  let matches = 0;
+  let summary;
+  function takeLine(line) {
+    if (!line.startsWith(RESULT_PREFIX)) return;
+    matches++;
+    summary = line;
+  }
+  return {
+    stream() {
+      const decoder = new StringDecoder('utf8');
+      let line = '';
+      function write(text) {
+        const parts = text.split('\n');
+        for (const part of parts.slice(0, -1)) {
+          takeLine((line + part).slice(0, RESULT_LIMIT + 1));
+          line = '';
+        }
+        line = (line + parts.at(-1)).slice(0, RESULT_LIMIT + 1);
+      }
+      return {
+        write(chunk) { write(decoder.write(chunk)); },
+        end() { write(decoder.end()); takeLine(line); },
+      };
+    },
+    result(exit) {
+      if (!matches) return { status: 'missing' };
+      if (matches > 1) return { status: 'invalid', issue: '结果摘要重复' };
+      let data;
+      try { data = JSON.parse(summary.slice(RESULT_PREFIX.length)); } catch { /* 统一报告格式错误 */ }
+      if (summary.length > RESULT_LIMIT || data?.version !== 1 || !nonnegativeInteger(data?.exit)
+        || !countFields.every((key) => nonnegativeInteger(data[key]))) {
+        return { status: 'invalid', issue: '结果摘要格式无效（需要版本 1、退出码及通过/失败/跳过计数）' };
+      }
+      if (data.exit !== exit || (exit === 0) !== (data.failed === 0)) {
+        return { status: 'invalid', issue: '结果摘要与实际退出码矛盾' };
+      }
+      const { passed, failed, skipped } = data;
+      return { status: 'valid', counts: { passed, failed, skipped, parser: 'result-v1' } };
+    },
+  };
+}
+
+function executionFault(receipt) {
+  if (receipt.errorCode === 'ETIMEDOUT') return '命令执行超时（ETIMEDOUT）';
+  if (receipt.error) return `命令没能启动：${receipt.errorCode ?? receipt.error}`;
+  if (receipt.signal) return `命令被信号 ${receipt.signal} 终止`;
+  return null;
+}
+
+function outcome(receipt) {
+  if (executionFault(receipt)) return 'execution-fault';
+  if (receipt.exit === 0) return 'passed';
+  if (receipt.resultSummary?.status !== undefined && receipt.resultSummary.status !== 'valid') return 'unresolved';
+  return nonnegativeInteger(receipt.counts?.failed) && receipt.counts.failed > 0 ? 'check-failed' : 'unresolved';
+}
+
 export function stamp(date) {
   const p = (n) => String(n).padStart(2, '0');
   return `${p(date.getMonth() + 1)}${p(date.getDate())}-${p(date.getHours())}${p(date.getMinutes())}`;
@@ -80,13 +146,12 @@ export function summaryLine(receipt) {
   const counts = c ? `${c.passed} 通过 ${c.skipped} 跳过 ${c.failed} 失败` : '用例数未解析';
   const head = receipt.head ? `HEAD ${receipt.head.slice(0, 7)}${receipt.dirty ? '+改动' : ''}` : '无 git';
   const flag = receipt.anomalies.length ? ` · ⚠ ${receipt.anomalies.join('；')}` : '';
-  const calib = receipt.expectFail ? (receipt.exit !== 0 ? ' · 校准通过：门禁确实会红' : ' · ✗ 校准失败：预期失败却退出 0') : '';
-  return `回执 ${receipt.id}: exit ${receipt.exit} · ${counts} · ${head} · ${Math.round(receipt.durationMs / 1000)}s${flag}${calib}`;
-}
-
-function repoRoot(cwd) {
-  const top = git(cwd, ['rev-parse', '--show-toplevel']);
-  return top.status === 0 && top.stdout.trim() ? top.stdout.trim() : cwd;
+  const result = outcome(receipt);
+  const calib = receipt.expectFail && result === 'check-failed' ? ' · 校准通过：确认检查失败'
+    : receipt.expectFail && receipt.exit === 0 ? ' · ✗ 校准失败：预期失败却退出 0' : '';
+  const unresolved = result === 'unresolved' ? ' · 非零退出，缺少可核对的失败证据' : '';
+  const binding = receipt.binding ? ` · ${bindingSummary(receipt.binding)}（采样 ${receipt.binding.fingerprintMs}ms）` : '';
+  return `回执 ${receipt.id}: exit ${receipt.exit} · ${counts} · ${head} · ${Math.round(receipt.durationMs / 1000)}s${flag}${calib}${unresolved}${binding}`;
 }
 
 // .harness/ 下的子目录；第一次建时写 .gitignore（只放过基线文件），回执、变异记录、测试锁日志都不进库。
@@ -94,13 +159,28 @@ export function harnessDir(root, sub) {
   const dir = resolve(root, '.harness', sub);
   mkdirSync(dir, { recursive: true });
   const ignore = resolve(root, '.harness/.gitignore');
-  if (!existsSync(ignore)) writeFileSync(ignore, '*\n!.gitignore\n!invariants-baseline.json\n');
+  try { writeFileSync(ignore, '*\n!.gitignore\n!invariants-baseline.json\n', { flag: 'wx' }); } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
   return dir;
 }
 
 export function writeReceipt(root, receipt) {
+  checkReceiptDirectory(root, { allowMissing: true });
   const dir = harnessDir(root, 'receipts');
-  writeFileSync(resolve(dir, `${receipt.id}.json`), JSON.stringify(receipt, null, 2) + '\n');
+  writeFileSync(resolve(dir, `${receipt.id}.json`), JSON.stringify(receipt, null, 2) + '\n', { flag: 'wx' });
+}
+
+function checkReceiptDirectory(root, { allowMissing = false } = {}) {
+  for (const name of ['.harness', RECEIPT_DIR]) {
+    const path = resolve(root, name);
+    try {
+      if (!lstatSync(path).isDirectory()) throw new Error(`${name} 必须是项目内的实际目录`);
+    } catch (error) {
+      if (allowMissing && error.code === 'ENOENT') return;
+      throw error;
+    }
+  }
 }
 
 // 跑回执的会话：HARNESS_SESSION_ID（手动或别的 agent 指定）优先，其次 Claude Code 给 Bash 的 CLAUDE_CODE_SESSION_ID；都没有记 null。
@@ -110,65 +190,155 @@ export function sessionId(env = process.env) {
 
 
 // 跑命令：输出原样转给终端，同时留尾部和用于解析的正文。
-export function run(argv, { cwd = process.cwd(), expectFail = false, quiet = false } = {}) {
-  return new Promise((done) => {
-    const root = repoRoot(cwd);
-    const started = new Date();
-    let body = '';
-    const child = spawn(argv[0], argv.slice(1), { cwd, stdio: ['inherit', 'pipe', 'pipe'] });
-    const take = (stream, sink) => stream.on('data', (chunk) => {
+export async function run(argv, {
+  cwd = process.cwd(), root: explicitRoot, expectFail = false, resultSummary = false, quiet = false,
+} = {}) {
+  const requested = explicitRoot === undefined ? cwd : resolve(canonical(cwd), explicitRoot);
+  const project = resolveProject(requested);
+  if (project.issue) throw new Error(project.issue);
+  const { root, gitRoot } = project;
+  if (explicitRoot !== undefined && (project.status !== 'configured' || project.cwd !== root || requested !== root)) {
+    throw new Error('--root 必须指向带有效 .harness.json 的实际项目配置根');
+  }
+  checkReceiptDirectory(root, { allowMissing: true });
+  const before = sampleWorktree(project);
+  const started = new Date();
+  let body = '';
+  const summary = resultSummary ? summaryReader() : null;
+  const child = spawn(argv[0], argv.slice(1), { cwd: project.cwd, stdio: ['inherit', 'pipe', 'pipe'] });
+  const take = (stream, sink) => {
+    const parser = summary?.stream();
+    stream.on('data', (chunk) => {
       if (!quiet) sink.write(chunk);
-      body += chunk.toString();
-      if (body.length > KEEP) body = body.slice(-KEEP);
+      parser?.write(chunk);
+      body = (body + chunk.toString()).slice(-KEEP);
     });
-    take(child.stdout, process.stdout);
-    take(child.stderr, process.stderr);
-    const finish = (exit, signal, error) => {
-      const ended = new Date();
-      const head = git(root, ['rev-parse', 'HEAD']);
-      const dirty = git(root, ['status', '--porcelain', '--untracked-files=no']);
-      const counts = error ? null : parseCounts(body);
-      const receipt = {
-        id: `R-${stamp(started)}-${randomBytes(2).toString('hex').slice(0, 3)}`,
-        cmd: argv, cwd, root,
-        head: head.status === 0 ? head.stdout.trim() : null,
-        dirty: dirty.status === 0 ? Boolean(dirty.stdout.trim()) : null,
-        startedAt: started.toISOString(), endedAt: ended.toISOString(), durationMs: ended - started,
-        session: sessionId(),
-        exit, signal: signal ?? null, error: error ? String(error.message ?? error) : null,
-        counts, anomalies: error ? [`命令没能启动：${error.code ?? error.message}`] : anomalies(exit, counts, body), expectFail,
-        runtime: { node: process.version, platform: process.platform },
-        tail: strip(body).slice(-TAIL),
-      };
-      writeReceipt(root, receipt);
-      done(receipt);
-    };
-    let settled = false;
-    child.on('error', (error) => { if (!settled) { settled = true; finish(127, null, error); } });
-    child.on('close', (code, signal) => { if (!settled) { settled = true; finish(code ?? 128, signal); } });
+    stream.on('end', () => parser?.end());
+  };
+  take(child.stdout, process.stdout);
+  take(child.stderr, process.stderr);
+  let error;
+  const { exitCode, signal } = await new Promise((done) => {
+    child.on('error', (failure) => { error = failure; });
+    child.on('close', (exitCode, signal) => done({ exitCode, signal }));
   });
+  const ended = new Date();
+  const binding = bindWorktree(before, sampleWorktree(project, before));
+  const head = gitRoot && git(gitRoot, ['rev-parse', 'HEAD']);
+  const dirty = gitRoot && git(gitRoot, ['status', '--porcelain', '--untracked-files=no']);
+  const exit = error ? 127 : (exitCode ?? 128);
+  const receipt = {
+    cmd: argv, cwd: project.cwd, root,
+    scope: {
+      version: 1, configRoot: project.configPath ? root : null, gitRoot,
+      projectPath: gitRoot ? localPath(gitRoot, root) : null,
+      cwdPath: localPath(root, project.cwd),
+    },
+    head: head?.status === 0 ? head.stdout.trim() : null,
+    dirty: dirty?.status === 0 ? Boolean(dirty.stdout.trim()) : null,
+    startedAt: started.toISOString(), endedAt: ended.toISOString(), durationMs: ended - started,
+    session: sessionId(),
+    exit, exitCode: error ? null : exitCode, signal, error: error ? String(error.message ?? error) : null,
+    errorCode: error?.code ?? null, expectFail, binding,
+    runtime: { node: process.version, platform: process.platform },
+    tail: strip(body).slice(-TAIL),
+  };
+  const fault = executionFault(receipt);
+  const { counts, ...summaryStatus } = summary && !fault ? summary.result(exit) : {};
+  if (summary) receipt.resultSummary = fault ? { status: 'ignored' } : summaryStatus;
+  receipt.counts = fault ? null : summary ? (counts ?? null) : parseCounts(body);
+  receipt.outcome = outcome(receipt);
+  receipt.anomalies = fault ? [fault] : anomalies(exit, receipt.counts, body);
+  if (summaryStatus.issue) receipt.anomalies.push(summaryStatus.issue);
+  for (let attempt = 0; attempt < 16; attempt++) {
+    receipt.id = `R-${stamp(started)}-${randomBytes(2).toString('hex').slice(0, 3)}`;
+    try {
+      writeReceipt(root, receipt);
+      return receipt;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+  }
+  throw new Error('无法分配新的回执编号');
+}
+
+function receiptShape(receipt, id) {
+  const scope = receipt?.scope;
+  return receipt?.id === id && nonnegativeInteger(receipt.exit)
+    && Array.isArray(receipt.cmd) && receipt.cmd.length > 0 && receipt.cmd.every((arg) => typeof arg === 'string')
+    && [receipt.root, receipt.cwd].every((path) => typeof path === 'string' && isAbsolute(path))
+    && (receipt.expectFail === undefined || typeof receipt.expectFail === 'boolean')
+    && (receipt.head == null || typeof receipt.head === 'string')
+    && (receipt.anomalies === undefined || Array.isArray(receipt.anomalies) && receipt.anomalies.every((item) => typeof item === 'string'))
+    && (receipt.counts == null || countFields.every((key) => nonnegativeInteger(receipt.counts[key])))
+    && (scope === undefined || (scope?.version === 1 && typeof scope.cwdPath === 'string'
+      && ['configRoot', 'gitRoot', 'projectPath'].every((key) => scope[key] === null || typeof scope[key] === 'string')));
+}
+
+function canonical(path) {
+  try { return realpathSync(path); } catch { return resolve(path); }
+}
+
+function belongsToProject(receipt, project) {
+  const { root, gitRoot } = project;
+  const cwd = canonical(receipt.cwd);
+  if (project.cwd !== root || canonical(receipt.root) !== root || !inside(root, cwd)) return false;
+  const scope = receipt.scope;
+  if (scope) {
+    const configRootMatches = scope.configRoot === root || (scope.configRoot === null && (!gitRoot || gitRoot === root));
+    return configRootMatches && scope.gitRoot === gitRoot
+      && scope.projectPath === (gitRoot ? localPath(gitRoot, root) : null)
+      && scope.cwdPath === localPath(root, cwd);
+  }
+  // 旧版写在 Git 根。只承认原 Git 根项目的存量，避免把旧的子项目执行当成仓根证据。
+  if (gitRoot && root !== gitRoot) return false;
+  let probe = cwd;
+  while (!existsSync(probe) && probe !== root) probe = dirname(probe);
+  return resolveProject(probe).root === root;
+}
+
+export function readReceipt(root, id, project = resolveProject(root)) {
+  const name = `${RECEIPT_DIR}/${id}.json`;
+  if (!/^R-\d{4}-\d{4}-[0-9a-f]{3}$/.test(id)) return { issue: '回执格式无效（编号）' };
+  let receipt;
+  try {
+    checkReceiptDirectory(root);
+    const path = resolve(root, name);
+    if (!lstatSync(path).isFile()) return { issue: `回执格式无效（${name} 不是常规文件）` };
+    receipt = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return { issue: `找不到回执（当前工作树本地 ${name}）` };
+    if (error instanceof SyntaxError) return { issue: `回执格式无效（${name}）` };
+    return { issue: `回执读不了（${name}：${error.code ?? error.message}）` };
+  }
+  if (!receiptShape(receipt, id)) return { issue: `回执格式无效（${name}）` };
+  if (project.issue || !belongsToProject(receipt, project)) return { issue: `回执项目归属不符（${name}）` };
+  return { receipt, gitRoot: project.gitRoot };
 }
 
 export function loadReceipt(root, id) {
-  try { return JSON.parse(readFileSync(resolve(root, RECEIPT_DIR, `${id}.json`), 'utf8')); } catch { return null; }
+  return readReceipt(root, id).receipt ?? null;
 }
 
 // 核对任务卡引用的回执：存在、退出 0、不是校准回执、跑了用例、没有异常、HEAD 是当前 HEAD 或其祖先。
 // red: true 时反过来当「改动前跑红」核对：必须是 --expect-fail 回执、真的红了，而且红在用例上（不是命令没起来、不是 0 个用例）。
-export function verifyReceipt(root, id, { red = false } = {}) {
-  const receipt = loadReceipt(root, id);
-  if (!receipt) return [`${id}：找不到回执（${RECEIPT_DIR}/${id}.json）`];
+export function verifyReceipt(root, id, { red = false, record = readReceipt(root, id) } = {}) {
+  const { receipt, issue, gitRoot } = record;
+  if (!receipt) return [`${id}：${issue}`];
   const problems = [];
+  const fault = executionFault(receipt);
   if (red) {
     if (!receipt.expectFail) problems.push(`${id}：不是 --expect-fail 回执，不能当改动前跑红的证据`);
     else if (receipt.exit === 0) problems.push(`${id}：预期失败却退出 0，没红`);
-    else if (receipt.counts && !receipt.counts.failed) problems.push(`${id}：退出 ${receipt.exit} 但没有失败的用例，红的不是测试`);
+    else if (!fault && outcome(receipt) !== 'check-failed') problems.push(`${id}：退出 ${receipt.exit}，缺少可核对的失败证据${receipt.counts ? '（没有失败的用例）' : ''}`);
   } else if (receipt.expectFail) problems.push(`${id}：这是校准回执（--expect-fail），不能当通过的证据`);
   else if (receipt.exit !== 0) problems.push(`${id}：退出码 ${receipt.exit}，不是通过`);
-  if (receipt.anomalies?.length) problems.push(`${id}：回执有异常：${receipt.anomalies.join('；')}`);
-  if (receipt.head) {
-    const now = git(root, ['rev-parse', 'HEAD']);
-    if (now.status === 0 && now.stdout.trim() !== receipt.head && git(root, ['merge-base', '--is-ancestor', receipt.head, 'HEAD']).status !== 0) {
+  if (fault) problems.push(`${id}：执行故障：${fault}`);
+  const otherAnomalies = receipt.anomalies?.filter((issue) => issue !== fault);
+  if (otherAnomalies?.length) problems.push(`${id}：回执有异常：${otherAnomalies.join('；')}`);
+  if (receipt.head && gitRoot) {
+    const now = git(gitRoot, ['rev-parse', 'HEAD']);
+    if (now.status === 0 && now.stdout.trim() !== receipt.head && git(gitRoot, ['merge-base', '--is-ancestor', receipt.head, 'HEAD']).status !== 0) {
       problems.push(`${id}：回执跑在 ${receipt.head.slice(0, 7)}，不是当前 HEAD 的祖先（换了分支或历史被改写）`);
     }
   }
@@ -227,9 +397,9 @@ async function selfTest() {
       assert.equal(fail.exit, 3); assert.match(verifyReceipt(fail.root, fail.id).join(), /退出码 3，不是通过/);
       rmSync(resolve(fail.root, RECEIPT_DIR, `${fail.id}.json`));
     });
-    await check('校准回执：预期失败、摘要说校准通过；不能当通过证据', async () => {
+    await check('校准回执：普通非零缺少失败证据；不能当通过证据', async () => {
       const calib = await run(sh('exit 1'), { cwd: repo, quiet: true, expectFail: true });
-      assert.match(summaryLine(calib), /校准通过/);
+      assert.match(summaryLine(calib), /缺少可核对的失败证据/);
       assert.match(verifyReceipt(calib.root, calib.id).join(), /校准回执/);
       const bad = await run(sh('exit 0'), { cwd: repo, quiet: true, expectFail: true });
       assert.match(summaryLine(bad), /校准失败/);
@@ -257,7 +427,7 @@ async function selfTest() {
       const red = await run(sh('echo "# tests 2"; echo "# pass 1"; echo "# fail 1"; exit 1'), { cwd: repo, quiet: true, expectFail: true });
       assert.deepEqual(verifyReceipt(red.root, red.id, { red: true }), []);
       const green = await run(sh('exit 1'), { cwd: repo, quiet: true, expectFail: true });
-      assert.deepEqual(verifyReceipt(green.root, green.id, { red: true }), [], '解析不出用例数时只看退出码');
+      assert.match(verifyReceipt(green.root, green.id, { red: true }).join(), /缺少可核对的失败证据/);
       const noRed = await run(sh('exit 0'), { cwd: repo, quiet: true, expectFail: true });
       assert.match(verifyReceipt(noRed.root, noRed.id, { red: true }).join(), /没红/);
       const plain = await run(sh('exit 1'), { cwd: repo, quiet: true });
@@ -266,12 +436,36 @@ async function selfTest() {
       assert.match(verifyReceipt(broken.root, broken.id, { red: true }).join(), /没有失败的用例/);
       const missing = await run(['harness-no-such-command-xyz'], { cwd: repo, quiet: true, expectFail: true });
       assert.match(verifyReceipt(missing.root, missing.id, { red: true }).join(), /没能启动/);
+      assert.match(summaryLine(red), /校准通过/);
       for (const r of [red, green, noRed, plain, broken, missing]) rmSync(resolve(r.root, RECEIPT_DIR, `${r.id}.json`));
     });
     await check('命令不存在：记 127 和启动失败', async () => {
       const missing = await run(['harness-no-such-command-xyz'], { cwd: repo, quiet: true });
       assert.equal(missing.exit, 127); assert.match(missing.anomalies.join(), /没能启动/);
       rmSync(resolve(missing.root, RECEIPT_DIR, `${missing.id}.json`));
+    });
+    await check('命令写盘时区分通过结果和运行期间变化', async () => {
+      const changed = await run(sh('echo fixture > sampled-input'), { cwd: repo, quiet: true });
+      assert.equal(changed.exit, 0);
+      assert.equal(changed.binding.status, 'changed');
+      assert.deepEqual(changed.binding.paths, ['sampled-input']);
+      assert.match(summaryLine(changed), /运行期间输入变化/);
+      rmSync(resolve(repo, 'sampled-input'));
+    });
+    await check('显式结果摘要：重复、失配不能盖过真实退出；信号优先', async () => {
+      const line = 'HARNESS_RESULT {"version":1,"exit":1,"passed":0,"failed":1,"skipped":0}';
+      const options = { cwd: repo, quiet: true, expectFail: true, resultSummary: true };
+      const valid = await run(sh(`echo '${line}'; exit 1`), options);
+      assert.equal(valid.outcome, 'check-failed');
+      const repeated = await run(sh(`echo '${line}'; echo '${line}' >&2; exit 1`), options);
+      assert.match(repeated.resultSummary.issue, /重复/);
+      assert.equal(repeated.outcome, 'unresolved');
+      const contradictory = await run(sh(`echo '${line}'; exit 2`), options);
+      assert.match(contradictory.resultSummary.issue, /退出码矛盾/);
+      const signaled = await run(sh(`echo '${line}'; kill -TERM $$`), options);
+      assert.equal(signaled.outcome, 'execution-fault');
+      assert.equal(signaled.resultSummary.status, 'ignored');
+      assert.match(verifyReceipt(signaled.root, signaled.id, { red: true }).join(), /SIGTERM/);
     });
     await check('HEAD 不是当前祖先就报', () => {
       const root = pass.root;
@@ -285,15 +479,28 @@ async function selfTest() {
   console.log(`回执自测：${count} 项通过`);
 }
 
+const USAGE = '用法：node receipt.mjs [--root <目录>] [--expect-fail] [--result-summary] -- <命令…>';
 const self = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (self && process.argv.includes('--self-test')) {
+if (self && process.argv.length === 3 && process.argv[2] === '--self-test') {
   await selfTest();
 } else if (self) {
-  const dash = process.argv.indexOf('--');
-  const argv = dash >= 0 ? process.argv.slice(dash + 1) : [];
-  if (!argv.length) { console.error('用法：node receipt.mjs [--expect-fail] -- <命令…>'); process.exit(2); }
-  const expectFail = process.argv.slice(2, dash).includes('--expect-fail');
-  const receipt = await run(argv, { expectFail });
-  console.log(`\n${summaryLine(receipt)}`);
-  process.exit(expectFail ? (receipt.exit !== 0 ? 0 : 1) : receipt.exit);
+  try {
+    const dash = process.argv.indexOf('--', 2);
+    if (dash < 0 || !process.argv[dash + 1]) throw new Error('请在 -- 后指定命令');
+    const options = {};
+    for (let i = 2; i < dash; i++) {
+      const arg = process.argv[i];
+      if (arg === '--expect-fail') options.expectFail = true;
+      else if (arg === '--result-summary') options.resultSummary = true;
+      else if (arg === '--root' && options.root === undefined && i + 1 < dash && process.argv[i + 1] && !process.argv[i + 1].startsWith('--')) {
+        options.root = process.argv[++i];
+      } else throw new Error(`无效选项：${arg}`);
+    }
+    const receipt = await run(process.argv.slice(dash + 1), options);
+    console.log(`\n${summaryLine(receipt)}`);
+    process.exitCode = options.expectFail ? (receipt.exit !== 0 ? 0 : 1) : receipt.exit;
+  } catch (error) {
+    console.error(`回执：${error.message}\n${USAGE}`);
+    process.exitCode = 2;
+  }
 }

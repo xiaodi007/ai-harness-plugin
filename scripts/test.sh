@@ -21,6 +21,8 @@ node plugins/harness/scripts/test-lock.mjs --self-test
 node plugins/harness/scripts/mutate.mjs --self-test
 python3 plugins/harness/scripts/context-watch.py --self-test
 node scripts/hook-contract-check.mjs
+node scripts/receipt-contract-check.mjs
+node scripts/receipt-fingerprint-check.mjs
 node scripts/mutation-check.mjs --self-test
 if [ "${1:-}" = --quick ]; then
   printf '%s\n' '快速测试：跳过定点变异全扫'
