@@ -9,9 +9,10 @@ import assert from 'node:assert/strict';
 import { cardStatus, exemption } from './card-check.mjs';
 import { sectionTable, readInvariants, readBaseline, tableProblems, SYSTEM_FILE } from './invariants.mjs';
 import { lockStats } from './test-lock.mjs';
+import { DEFAULT_CARD_DIR, resolveProject } from './project-scope.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-export const DEFAULTS = { cardDir: 'docs/tasks', decisionsFile: 'DECISIONS.md', budgets: { agentsLines: 200, decisionsKB: 100, activeCards: 12, cardKB: 30 } };
+export const DEFAULTS = { cardDir: DEFAULT_CARD_DIR, decisionsFile: 'DECISIONS.md', budgets: { agentsLines: 200, decisionsKB: 100, activeCards: 12, cardKB: 30 } };
 const CARD_HEAD = 4096;
 
 const gitEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))), GIT_OPTIONAL_LOCKS: '0' });
@@ -30,24 +31,22 @@ function readHead(path, limit = CARD_HEAD) {
   return text.length > limit ? text.slice(0, limit) : text;
 }
 
-// 返回要报给维护者的告警行（可能为空）。非 git、optOut 不报。
-export function foundationWarnings(cwd, now = new Date()) {
-  const probe = git(cwd, ['rev-parse', '--show-toplevel']);
-  if (probe.status !== 0 || !probe.stdout.trim()) return [];
-  const root = probe.stdout.trim();
-  const configPath = resolve(root, '.harness.json');
-  if (!existsSync(configPath)) {
-    return hasCode(root) ? ['本仓未接入方法论：运行 /harness:init（不打算接入就建 .harness.json 写 {"optOut": true}）'] : [];
+// 返回要报给维护者的告警行（可能为空）。非 Git 且未接入、optOut 不报。
+export function foundationWarnings(cwd, now = new Date(), project = resolveProject(cwd)) {
+  const { root, gitRoot, config, cards } = project;
+  if (project.status === 'unconfigured') {
+    return gitRoot && hasCode(root) ? ['本仓未接入方法论：运行 /harness:init（不打算接入就建 .harness.json 写 {"optOut": true}）'] : [];
   }
-  let config;
-  try { config = JSON.parse(readFileSync(configPath, 'utf8')); } catch (error) { return [`.harness.json 读不了：${String(error.message).slice(0, 80)}`]; }
-  if (config.optOut) return [];
+  if (project.status === 'invalid') return [project.issue];
+  if (project.status === 'opt-out') return [];
   if (config.checks?.foundation === 'off') return [];
   const budgets = { ...DEFAULTS.budgets, ...(config.budgets ?? {}) };
-  const cardDir = config.cardDir || DEFAULTS.cardDir;
+  const cardDir = cards.dir;
   const decisionsFile = config.decisionsFile || DEFAULTS.decisionsFile;
   const warnings = [];
-  const missing = ['AGENTS.md', decisionsFile, cardDir].filter((path) => !existsSync(resolve(root, path)));
+  const missing = ['AGENTS.md', decisionsFile].filter((path) => !existsSync(resolve(root, path)));
+  if (cards.status === 'missing') missing.push(cardDir);
+  if (cards.status === 'invalid') warnings.push(cards.issue);
   if (missing.length) warnings.push(`地基缺：${missing.join('、')}（/harness:init 补齐）`);
   const over = [];
   try {
@@ -59,7 +58,9 @@ export function foundationWarnings(cwd, now = new Date()) {
     if (kb > budgets.decisionsKB) over.push(`DECISIONS ${kb}KB / ${budgets.decisionsKB}KB`);
   } catch { /* 同上。 */ }
   let names = [];
-  try { names = readdirSync(resolve(root, cardDir)).filter((name) => name.endsWith('.md') && name !== 'README.md' && !name.startsWith('_')); } catch { /* 同上。 */ }
+  if (cards.status === 'ready') {
+    try { names = readdirSync(resolve(root, cardDir)).filter((name) => name.endsWith('.md') && name !== 'README.md' && !name.startsWith('_')); } catch { /* 同上。 */ }
+  }
   const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
   let active = 0;
   let exempt = 0;

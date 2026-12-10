@@ -3,12 +3,14 @@
 // 「上次看过」记在 .harness/brief-seen（本机）；SessionStart 用 pendingBriefs 报「上次以来 N 张卡完成」。
 // 用法：node briefs.mjs [--since YYYY-MM-DD] [--mark]；--self-test。
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, readdirSync, statSync, existsSync, utimesSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { dirname, resolve, join, basename } from 'node:path';
+import { dirname, resolve, join, basename, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { sections, cardStatus } from './card-check.mjs';
 import { latestMutation, mutationLine } from './mutate.mjs';
+import { DEFAULT_CARD_DIR, resolveProject } from './project-scope.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 export const BRIEF_FIELDS = ['行为变化', '决定者', '保住', '证据', '风险'];
@@ -29,11 +31,8 @@ export function brief(text) {
   return out;
 }
 
-function config(root) { try { return JSON.parse(readFileSync(resolve(root, '.harness.json'), 'utf8')); } catch { return {}; } }
-
 // 卡目录顶层和 archive 下的 done 卡，按修改时间过滤。
-function doneCards(root, since) {
-  const dir = config(root).cardDir || 'docs/tasks';
+function doneCards(root, dir, since) {
   const out = [];
   const walk = (rel) => {
     let names;
@@ -52,23 +51,34 @@ function doneCards(root, since) {
   return out.sort((a, b) => b.at - a.at);
 }
 
-export function seenAt(root, now = Date.now()) {
-  try { return Number(readFileSync(resolve(root, SEEN_FILE), 'utf8').trim()) || now - DEFAULT_DAYS * DAY; } catch { return now - DEFAULT_DAYS * DAY; }
+function seenFile(root, projectRoot) {
+  if (root === projectRoot) return resolve(root, SEEN_FILE);
+  const key = createHash('sha256').update(relative(root, projectRoot)).digest('hex');
+  return resolve(root, SEEN_FILE + '.d', key);
 }
-export function markSeen(root, now = Date.now()) {
-  mkdirSync(resolve(root, '.harness'), { recursive: true });
+
+export function seenAt(root, now = Date.now(), projectRoot = root) {
+  try { return Number(readFileSync(seenFile(root, projectRoot), 'utf8').trim()) || now - DEFAULT_DAYS * DAY; } catch { return now - DEFAULT_DAYS * DAY; }
+}
+export function markSeen(root, now = Date.now(), projectRoot = root) {
+  const path = seenFile(root, projectRoot);
+  mkdirSync(dirname(path), { recursive: true });
   const ignore = resolve(root, '.harness/.gitignore');
   if (!existsSync(ignore)) writeFileSync(ignore, '*\n!.gitignore\n!invariants-baseline.json\n');
-  writeFileSync(resolve(root, SEEN_FILE), String(now));
+  writeFileSync(path, String(now));
 }
 
-export function pendingBriefs(root, now = Date.now()) {
-  if (!existsSync(resolve(root, '.harness.json'))) return 0;
-  return doneCards(root, seenAt(root, now)).length;
+export function pendingBriefs(cwd, now = Date.now(), project = resolveProject(cwd)) {
+  if (project.status !== 'configured' || project.cards.status !== 'ready') return 0;
+  const { root, cards } = project;
+  return doneCards(root, cards.dir, seenAt(project.gitRoot ?? root, now, root)).length;
 }
 
-export function render(root, since) {
-  const cards = doneCards(root, since);
+export function render(cwd, since, project = resolveProject(cwd)) {
+  const { root, gitRoot } = project;
+  const issue = project.issue ?? project.cards?.issue;
+  if (issue) return `⚠ ${issue}`;
+  const cards = doneCards(root, project.cards?.dir ?? DEFAULT_CARD_DIR, since);
   const day = (ms) => new Date(ms).toISOString().slice(0, 10);
   const lines = [`# 变更简报（${day(since)} 以来，${cards.length} 张卡完成）`, ''];
   if (!cards.length) lines.push('这段时间没有完成的卡。');
@@ -80,7 +90,7 @@ export function render(root, since) {
     else for (const field of BRIEF_FIELDS) lines.push(`- ${field}：${b[field] || '⚠ 没写'}`);
     lines.push('');
   }
-  const mutation = latestMutation(root);
+  const mutation = latestMutation(gitRoot ?? root);
   if (mutation) lines.push('---', `${mutationLine(mutation)}（最近一次，只是信号，不拦；node mutate.mjs 重跑）`);
   return lines.join('\n');
 }
@@ -99,6 +109,7 @@ function selfTest() {
     const repo = resolve(tmp, 'repo');
     const dir = resolve(repo, 'docs/tasks');
     mkdirSync(resolve(dir, 'archive/2026-10'), { recursive: true });
+    assert.equal(spawnSync('git', ['init', '-q'], { cwd: repo }).status, 0);
     const now = Date.now();
     const put = (path, text, at) => { writeFileSync(resolve(repo, path), text); const t = new Date(at); utimesSync(resolve(repo, path), t, t); };
     put('docs/tasks/2026-11-08-导出.md', card('导出', 'done', full), now - 3600000);
@@ -138,10 +149,13 @@ function selfTest() {
 const self = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (self && process.argv.includes('--self-test')) selfTest();
 else if (self) {
-  const top = spawnSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' });
-  const root = top.status === 0 && top.stdout.trim() ? top.stdout.trim() : process.cwd();
+  const cwd = process.cwd();
+  const project = resolveProject(cwd);
+  const { root, gitRoot } = project;
+  const storageRoot = gitRoot ?? root;
+  const now = Date.now();
   const i = process.argv.indexOf('--since');
-  const since = i > 0 ? Date.parse(process.argv[i + 1]) : seenAt(root);
-  console.log(render(root, Number.isNaN(since) ? seenAt(root) : since));
-  if (process.argv.includes('--mark')) markSeen(root);
+  const since = i > 0 ? Date.parse(process.argv[i + 1]) : NaN;
+  console.log(render(cwd, Number.isNaN(since) ? seenAt(storageRoot, now, root) : since, project));
+  if (process.argv.includes('--mark') && !project.issue && !project.cards?.issue) markSeen(storageRoot, now, root);
 }

@@ -1,12 +1,23 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const plugin = resolve(root, 'plugins/harness');
-const { hooks } = JSON.parse(readFileSync(resolve(plugin, 'hooks/hooks.json'), 'utf8'));
+const json = (path) => JSON.parse(readFileSync(path, 'utf8'));
+const manifest = json(resolve(plugin, '.claude-plugin/plugin.json'));
+const marketplace = json(resolve(root, '.claude-plugin/marketplace.json'));
+const template = json(resolve(plugin, 'templates/.harness.json'));
+const version = /^\d+\.\d+\.\d+(?:[-+][\w.-]+)*$/;
+assert.ok(typeof manifest.name === 'string' && manifest.name);
+assert.match(manifest.version, version);
+assert.ok(marketplace.name && marketplace.plugins.some(({ name, source }) => name === manifest.name && resolve(root, source) === plugin));
+assert.match(template.templates, version);
+assert.ok(typeof template.cardDir === 'string' && template.cardDir);
+assert.ok(template.checks && typeof template.checks === 'object' && !Array.isArray(template.checks));
+const { hooks } = json(resolve(plugin, 'hooks/hooks.json'));
 assert.deepEqual(Object.keys(hooks).sort(), ['PreToolUse', 'SessionStart', 'Stop']);
 const entries = (event) => hooks[event].flatMap(({ hooks }) => hooks);
 const sessionStart = entries('SessionStart');
@@ -39,16 +50,21 @@ try {
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
     CLAUDE_PLUGIN_ROOT: plugin, HOME: home, TMPDIR: tmp, AI_LEDGER_FILE: resolve(tmp, 'events.jsonl'),
   };
-  const init = spawnSync('git', ['init', '-q'], { cwd: repo, env, encoding: 'utf8' });
-  assert.equal(init.status, 0, init.stderr || init.error?.message);
+  const git = (cwd, ...args) => {
+    const result = spawnSync('git', args, { cwd, env, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr || result.error?.message);
+  };
+  git(repo, 'init', '-q');
   const run = (hook, input) => {
     assert.equal(hook.type, 'command');
+    assert.ok(Number.isFinite(hook.timeout) && hook.timeout > 0, hook.command);
+    const cwd = hook === stop[1] ? repo : tmp; // Python 上下文提醒用进程目录读取项目设置。
     const result = spawnSync('sh', ['-c', hook.command], {
-      cwd: repo, env, input, encoding: 'utf8', timeout: hook.timeout * 1_000,
+      cwd, env, input, encoding: 'utf8', timeout: hook.timeout * 1_000,
     });
     assert.equal(result.status, 0, result.stderr || result.error?.message || hook.command);
     assert.equal(result.stderr, '', hook.command);
-    return JSON.parse(result.stdout);
+    return result.stdout ? JSON.parse(result.stdout) : null;
   };
   const payload = (hook_event_name, fields = {}) => JSON.stringify({ cwd: repo, session_id, hook_event_name, ...fields });
   const bad = '{broken';
@@ -59,7 +75,7 @@ try {
   assert.match(start.hookSpecificOutput.additionalContext, /harness 工具：/);
   assert.match(run(sessionStart[0], bad).hookSpecificOutput.additionalContext, /输入读取失败/);
 
-  const edit = run(preToolUse[0], payload('PreToolUse', { tool_name: 'Write', tool_input: { file_path: 'docs/scenarios/a.yaml' } }));
+  const edit = run(preToolUse[0], payload('PreToolUse', { tool_name: 'Write', tool_input: { file_path: resolve(repo, 'docs/scenarios/a.yaml') } }));
   assert.equal(edit.hookSpecificOutput.hookEventName, 'PreToolUse');
   assert.equal(edit.hookSpecificOutput.permissionDecision, 'deny');
   assert.match(edit.hookSpecificOutput.permissionDecisionReason, /docs\/scenarios\/a.yaml/);
@@ -69,13 +85,137 @@ try {
   const card = run(stop[0], stopPayload);
   assert.equal(card.decision, 'block');
   assert.match(card.reason, /未交付\.md/);
+  const repeated = run(stop[0], stopPayload);
+  assert.equal(repeated.decision, undefined);
+  assert.match(repeated.systemMessage, /未交付\.md/);
   assert.match(run(stop[0], bad).systemMessage, /交付校验读取失败/);
 
   const context = run(stop[1], stopPayload);
   assert.match(context.systemMessage, /^🔴.+70%/);
   assert.doesNotMatch(context.systemMessage, /脚本自己出错/);
   assert.deepEqual(run(stop[1], bad), {});
-  console.log('hook 契约检查：4 个入口的正常及损坏载荷通过');
+
+  for (const cwd of [resolve(repo, 'deleted-worktree'), resolve(repo, '.git')]) {
+    const degraded = run(sessionStart[0], payload('SessionStart', { cwd }));
+    assert.match(degraded.systemMessage, /项目范围读不了/);
+    assert.match(degraded.hookSpecificOutput?.additionalContext ?? '', /在跑的外部活/);
+    const stopped = run(stop[0], payload('Stop', { cwd }));
+    assert.match(stopped?.systemMessage ?? '', /项目范围读不了/);
+    assert.equal(stopped.decision, undefined);
+    const edited = run(preToolUse[0], payload('PreToolUse', { cwd, tool_name: 'Write', tool_input: { file_path: 'docs/scenarios/a.yaml' } }));
+    assert.match(edited?.systemMessage ?? '', /项目范围读不了/);
+    assert.equal(edited.hookSpecificOutput, undefined);
+  }
+
+  const createProject = (name, label) => {
+    const scope = resolve(repo, 'apps', name);
+    const cardPath = resolve(scope, 'work/cards');
+    const cwd = resolve(scope, 'src/deep');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(cardPath, { recursive: true });
+    const config = { cardDir: 'work/cards', budgets: { activeCards: 0 }, checks: { testLock: 'block' } };
+    writeFileSync(resolve(scope, '.harness.json'), JSON.stringify(config));
+    writeFileSync(resolve(scope, 'AGENTS.md'), '# 指令\n');
+    writeFileSync(resolve(scope, 'DECISIONS.md'), '# 决策\n');
+    writeFileSync(resolve(cardPath, '未交付.md'), `# ${label}简报\n\n- 状态：done\n`);
+    writeFileSync(resolve(cardPath, `${label}.md`), `# 开工\n\n- 状态：active\n\n## 交接\n- 等你：${label}确认\n`);
+    return { scope, cardPath, cwd, config };
+  };
+  writeFileSync(resolve(cards, '根.md'), '# 根\n\n- 状态：active\n\n## 交接\n- 等你：根项目确认\n- 改测试：根项目豁免理由\n');
+  const child = createProject('child', '子项目');
+  const sibling = createProject('sibling', '同级项目');
+  const childConfig = resolve(child.scope, '.harness.json');
+  const runScript = (script, cwd, args = []) => spawnSync(process.execPath, [resolve(plugin, 'scripts', script), ...args], { cwd, env, encoding: 'utf8' });
+  git(repo, 'add', '--', 'apps/child/work/cards/子项目.md');
+  git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'committed child card');
+  writeFileSync(resolve(child.cardPath, '未提交.md'), '# 工作区卡\n\n- 状态：active\n\n## 交接\n- 等你：工作区确认\n');
+  const childStart = run(sessionStart[0], payload('SessionStart', { cwd: child.cwd }));
+  assert.match(childStart.systemMessage, /等你 2 条/);
+  assert.match(childStart.hookSpecificOutput.additionalContext, /子项目确认/);
+  assert.match(childStart.hookSpecificOutput.additionalContext, /工作区确认/);
+  assert.match(childStart.systemMessage, /进行中的卡 2 张 \/ 0/);
+  assert.match(childStart.systemMessage, /1 张卡完成/);
+  assert.doesNotMatch(childStart.hookSpecificOutput.additionalContext, /根项目确认|同级项目确认/);
+
+  for (const { cwd } of [child, sibling]) {
+    const scopedStop = run(stop[0], payload('Stop', { cwd }));
+    assert.equal(scopedStop.decision, 'block', '同会话下另一个配置范围的同名卡仍要校验');
+    assert.match(scopedStop.reason, /work\/cards\/未交付\.md/);
+  }
+  const target = resolve(child.scope, 'docs/scenarios/a.yaml');
+  const editChild = (filePath = target) => run(preToolUse[0], payload('PreToolUse', { tool_name: 'Write', tool_input: { file_path: filePath } }));
+  assert.equal(editChild().hookSpecificOutput.permissionDecision, 'deny', '跨项目绝对路径要用编辑目标的配置');
+  assert.equal(editChild(resolve(child.scope, 'docs/scenarios/new/deep/a.yaml')).hookSpecificOutput.permissionDecision, 'deny');
+  writeFileSync(childConfig, '{"optOut":true}');
+  assert.equal(editChild(), null, '编辑目标的 optOut 应优先于根仓配置');
+  writeFileSync(childConfig, JSON.stringify(child.config));
+  writeFileSync(resolve(child.cardPath, '豁免.md'), '# 豁免\n\n- 状态：active\n\n## 契约\n- 改测试：子项目豁免理由\n');
+  assert.match(editChild().systemMessage, /work\/cards\/豁免\.md.*子项目豁免理由/);
+
+  const childBrief = runScript('briefs.mjs', child.cwd, ['--mark']);
+  assert.equal(childBrief.status, 0, childBrief.stderr);
+  assert.match(childBrief.stdout, /子项目简报/);
+  assert.doesNotMatch(childBrief.stdout, /同级项目简报/);
+  assert.doesNotMatch(runScript('briefs.mjs', child.cwd).stdout, /子项目简报/);
+  assert.match(runScript('briefs.mjs', sibling.cwd).stdout, /同级项目简报/);
+  assert.match(runScript('briefs.mjs', repo).stdout, /未交付/);
+
+  const worktree = resolve(tmp, 'linked');
+  git(repo, 'worktree', 'add', '--detach', '-q', worktree, 'HEAD');
+  const linkedChild = resolve(worktree, 'apps/child');
+  writeFileSync(resolve(linkedChild, '.harness.json'), JSON.stringify(child.config));
+  writeFileSync(resolve(linkedChild, 'work/cards/工作树简报.md'), '# 工作树简报\n\n- 状态：done\n');
+  const linkedStart = run(sessionStart[0], payload('SessionStart', { cwd: linkedChild }));
+  assert.match(linkedStart.hookSpecificOutput.additionalContext, /子项目确认/);
+  assert.doesNotMatch(linkedStart.hookSpecificOutput.additionalContext, /工作区确认/);
+  const linkedBrief = runScript('briefs.mjs', linkedChild, ['--mark']);
+  assert.equal(linkedBrief.status, 0, linkedBrief.stderr);
+  assert.match(linkedBrief.stdout, /工作树简报/);
+  assert.doesNotMatch(linkedBrief.stdout, /子项目简报/);
+  assert.equal(existsSync(resolve(worktree, '.harness/brief-seen.d')), true);
+
+  const preview = runScript('init.mjs', child.cwd, ['--dry-run']);
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.match(preview.stdout, /将新建：.*work\/cards\/_模板\.md/);
+  assert.equal(existsSync(resolve(child.cardPath, '_模板.md')), false);
+  const conflict = runScript('init.mjs', child.cwd, ['--card-dir', 'elsewhere']);
+  assert.equal(conflict.status, 1);
+  assert.match(conflict.stderr, /cardDir 冲突/);
+  assert.equal(existsSync(resolve(child.scope, 'PROJECT.md')), false);
+  const applied = runScript('init.mjs', child.cwd);
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.equal(existsSync(resolve(child.cardPath, '_模板.md')), true);
+  assert.deepEqual(json(childConfig), child.config);
+  assert.equal(existsSync(resolve(repo, 'PROJECT.md')), false);
+
+  const independent = resolve(child.scope, 'independent');
+  mkdirSync(independent);
+  git(independent, 'init', '-q');
+  assert.doesNotMatch(run(sessionStart[0], payload('SessionStart', { cwd: independent })).hookSpecificOutput.additionalContext, /子项目确认/);
+  assert.equal(run(stop[0], payload('Stop', { cwd: independent })), null);
+
+  symlinkSync(sibling.cardPath, resolve(child.scope, 'alias'));
+  for (const [config, diagnostic] of [
+    ['{bad', /读不了/], ['{"optOut":true}', /optOut/], ['{"cardDir":"missing"}', /任务卡目录不存在/],
+    ['{"cardDir":"../sibling/work/cards"}', /cardDir 超出项目目录/], ['{"cardDir":"alias"}', /cardDir 超出项目目录/],
+  ]) {
+    writeFileSync(childConfig, config);
+    const result = run(sessionStart[0], payload('SessionStart', { cwd: child.cwd }));
+    assert.match(result.systemMessage, diagnostic);
+    assert.doesNotMatch(result.hookSpecificOutput.additionalContext, /根项目确认|子项目确认|同级项目确认/);
+    assert.match(runScript('briefs.mjs', child.cwd).stdout, diagnostic);
+    const stopped = run(stop[0], payload('Stop', { cwd: child.cwd, session_id: 'fallback-check' }));
+    assert.equal(stopped?.decision, undefined);
+    if (stopped) assert.match(stopped.systemMessage, diagnostic);
+  }
+
+  mkdirSync(resolve(child.scope, 'docs/协作/任务'), { recursive: true });
+  writeFileSync(resolve(child.scope, 'docs/协作/任务/旧卡.md'), '# 旧卡\n\n- 状态：active\n\n## 交接\n- 等你：旧目录确认\n');
+  writeFileSync(childConfig, '{}');
+  const defaultScope = run(sessionStart[0], payload('SessionStart', { cwd: child.cwd }));
+  assert.match(defaultScope.hookSpecificOutput.additionalContext, /cardDir 默认为 docs\/tasks/);
+  assert.doesNotMatch(defaultScope.hookSpecificOutput.additionalContext, /旧目录确认/);
+  console.log('hook 契约及寻址检查：4 个入口、嵌套项目、简报和接入通过');
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

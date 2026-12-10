@@ -2,18 +2,18 @@
 // 接入器的落盘部分：把 templates/ 里缺的地基文件拷进仓库，已有的一律不覆盖，只报差异建议。
 // 用法：node init.mjs [--root DIR] [--card-dir DIR] [--dry-run]；--self-test 自测。
 // 起草 AGENTS.md、立项对话由 /harness:init 命令里的模型做，本脚本不碰内容。
-import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, readdirSync, statSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, readdirSync, statSync, existsSync, lstatSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, resolve, relative, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { foundationWarnings } from './foundation.mjs';
 import { checkCard } from './card-check.mjs';
+import { DEFAULT_CARD_DIR, existingCardDir, resolveCardDir, resolveProject } from './project-scope.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '../../..');
 const TEMPLATES = resolve(HERE, '../templates');
-const CARD_DEFAULT = 'docs/tasks';
 const DECISIONS_DEFAULT = 'DECISIONS.md';
 
 function list(dir, base = dir) {
@@ -24,32 +24,33 @@ function list(dir, base = dir) {
 }
 
 const gitEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))), GIT_OPTIONAL_LOCKS: '0' });
-export function targetRoot(cwd) {
-  const result = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', env: gitEnv() });
-  return result.status === 0 && result.stdout.trim() ? result.stdout.trim() : resolve(cwd);
-}
-
-// 已有任务卡目录（keel 式）就沿用，不另起 docs/tasks。
-export function existingCardDir(root) {
-  for (const dir of ['docs/tasks', 'docs/协作/任务', 'tasks']) {
-    try { if (statSync(resolve(root, dir)).isDirectory()) return dir; } catch { /* 下一个。 */ }
+function entryExists(path) {
+  try { lstatSync(path); return true; } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
   }
-  return null;
 }
 
 // 决策文件：.harness.json 配了 decisionsFile 就用它；否则沿用已有的根目录或 docs/ 下的 DECISIONS.md。
-export function existingDecisionsFile(root) {
-  try {
-    const configured = JSON.parse(readFileSync(resolve(root, '.harness.json'), 'utf8')).decisionsFile;
-    if (configured) return configured;
-  } catch { /* 没有或读不了配置，按文件找。 */ }
+function existingDecisionsFile(root, config) {
+  if (config?.decisionsFile) return config.decisionsFile;
   return ['DECISIONS.md', 'docs/DECISIONS.md'].find((path) => existsSync(resolve(root, path))) ?? null;
 }
 
 // 返回 { created, kept, advice }；dryRun 时不写。
-export function init(root, { cardDir, dryRun = false } = {}) {
-  const dir = cardDir || existingCardDir(root) || CARD_DEFAULT;
-  const decisions = existingDecisionsFile(root) || DECISIONS_DEFAULT;
+export function init(cwd, { cardDir, dryRun = false } = {}) {
+  const project = resolveProject(cwd);
+  if (project.issue) throw new Error(project.issue);
+  const { root, config } = project;
+  const cards = project.cards ?? resolveCardDir(root, cardDir ?? existingCardDir(root, [DEFAULT_CARD_DIR, 'docs/协作/任务', 'tasks']) ?? DEFAULT_CARD_DIR);
+  if (cards.status === 'invalid') throw new Error(cards.issue);
+  if (project.cards && cardDir !== undefined) {
+    const requested = resolveCardDir(root, cardDir);
+    if (requested.status === 'invalid') throw new Error(requested.issue);
+    if (requested.dir !== cards.dir) throw new Error(`--card-dir 与当前生效的 cardDir 冲突：${cards.dir}（来自 ${project.configPath}）`);
+  }
+  const dir = cards.dir;
+  const decisions = existingDecisionsFile(root, config) || DECISIONS_DEFAULT;
   const created = [];
   const kept = [];
   const advice = [];
@@ -57,13 +58,20 @@ export function init(root, { cardDir, dryRun = false } = {}) {
     const target = template.startsWith('docs/tasks/') ? join(dir, template.slice('docs/tasks/'.length))
       : template === DECISIONS_DEFAULT ? decisions : template;
     const path = resolve(root, target);
-    if (existsSync(path)) { kept.push(target); continue; }
+    if (dryRun && entryExists(path)) { kept.push(target); continue; }
     let text = readFileSync(resolve(TEMPLATES, template), 'utf8');
     if (template === '.harness.json') {
-      text = text.replace(`"cardDir": "${CARD_DEFAULT}"`, `"cardDir": ${JSON.stringify(dir)}`)
-        .replace(`"decisionsFile": "${DECISIONS_DEFAULT}"`, `"decisionsFile": ${JSON.stringify(decisions)}`);
+      text = text.replace(`"cardDir": "${DEFAULT_CARD_DIR}"`, () => `"cardDir": ${JSON.stringify(dir)}`)
+        .replace(`"decisionsFile": "${DECISIONS_DEFAULT}"`, () => `"decisionsFile": ${JSON.stringify(decisions)}`);
     }
-    if (!dryRun) { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, text); }
+    if (!dryRun) {
+      mkdirSync(dirname(path), { recursive: true });
+      try { writeFileSync(path, text, { flag: 'wx' }); } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        kept.push(target);
+        continue;
+      }
+    }
     created.push(target);
   }
   // 已有文件只给建议：内容由维护者决定。
@@ -95,6 +103,7 @@ function selfTest() {
     check('新仓：模板全部生成，cardDir 为 docs/tasks', () => {
       const root = resolve(tmp, 'new');
       mkdirSync(root);
+      assert.equal(spawnSync('git', ['init', '-q'], { cwd: root, env: gitEnv() }).status, 0);
       const out = init(root);
       for (const file of ['AGENTS.md', 'CLAUDE.md', 'PROJECT.md', 'DECISIONS.md', '.harness.json', 'docs/SYSTEM.md', 'docs/tasks/README.md', 'docs/tasks/_模板.md']) {
         assert.ok(out.created.includes(file), `${file} 未生成`); assert.ok(existsSync(resolve(root, file)));
@@ -138,13 +147,15 @@ function selfTest() {
     check('dry-run 不写盘', () => {
       const root = resolve(tmp, 'dry');
       mkdirSync(root);
+      assert.equal(spawnSync('git', ['init', '-q'], { cwd: root, env: gitEnv() }).status, 0);
       const out = init(root, { dryRun: true });
-      assert.ok(out.created.length > 5); assert.deepEqual(readdirSync(root), []);
+      assert.ok(out.created.length > 5); assert.deepEqual(readdirSync(root), ['.git']);
       assert.match(report(out, true), /^预演（未写入）/);
     });
     check('--card-dir 覆盖', () => {
       const root = resolve(tmp, 'custom');
       mkdirSync(root);
+      assert.equal(spawnSync('git', ['init', '-q'], { cwd: root, env: gitEnv() }).status, 0);
       const out = init(root, { cardDir: 'work/cards' });
       assert.ok(existsSync(resolve(root, 'work/cards/_模板.md')));
       assert.equal(out.cardDir, 'work/cards');
@@ -164,6 +175,10 @@ if (self && process.argv.includes('--self-test')) selfTest();
 else if (self) {
   const arg = (name) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
   const dryRun = process.argv.includes('--dry-run');
-  const root = targetRoot(arg('--root') ?? process.cwd());
-  console.log(report(init(root, { cardDir: arg('--card-dir'), dryRun }), dryRun));
+  try {
+    console.log(report(init(arg('--root') ?? process.cwd(), { cardDir: arg('--card-dir'), dryRun }), dryRun));
+  } catch (error) {
+    console.error(`harness 接入失败：${error.message}`);
+    process.exitCode = 1;
+  }
 }

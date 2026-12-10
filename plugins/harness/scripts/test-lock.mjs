@@ -10,8 +10,9 @@ import { spawnSync } from 'node:child_process';
 import { dirname, resolve, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { harnessRoot, sections, cardStatus } from './card-check.mjs';
+import { sections, cardStatus } from './card-check.mjs';
 import { harnessDir, sessionId } from './receipt.mjs';
+import { resolveProject } from './project-scope.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 export const DEFAULT_LOCK = ['docs/scenarios/**', '.harness/scenarios.lock.json'];
@@ -37,10 +38,6 @@ export function globRegex(glob) {
   return new RegExp(`^${out}$`);
 }
 export const matchesAny = (path, globs) => globs.some((glob) => globRegex(glob).test(path));
-
-function readConfig(root) {
-  try { return JSON.parse(readFileSync(resolve(root, '.harness.json'), 'utf8')); } catch { return null; }
-}
 
 // 文件可能还不存在（Write 新建），往上找到第一个存在的目录再找仓根。
 function existingDir(path) {
@@ -85,23 +82,31 @@ export function lockDecision(input, now = Date.now()) {
   const raw = input.tool_input?.file_path;
   if (typeof raw !== 'string' || !raw) return null;
   const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
-  const file = isAbsolute(raw) ? raw : resolve(cwd, raw);
-  const root = harnessRoot(existingDir(file));
-  const config = root && readConfig(root);
-  if (!config || config.optOut) return null;
+  const absolute = isAbsolute(raw);
+  if (!absolute) {
+    try {
+      if (!statSync(cwd).isDirectory()) throw new Error('cwd 不是目录');
+    } catch (error) { return { systemMessage: `项目范围读不了：相对编辑路径的 cwd 不可用（${error.code ?? error.message}）` }; }
+  }
+  const file = absolute ? raw : resolve(cwd, raw);
+  const directory = existingDir(file);
+  const project = resolveProject(directory);
+  if (project.status === 'invalid') return { systemMessage: project.issue };
+  if (project.status !== 'configured') return null;
+  const { root, config, cards } = project;
   const mode = config.checks?.testLock;
   if (mode !== 'block' && mode !== 'warn') return null;
-  const rel = relative(root, file).split(sep).join('/');
+  const rel = relative(root, resolve(project.cwd, relative(directory, file))).split(sep).join('/');
   if (rel.startsWith('../')) return null;
   const globs = Array.isArray(config.testLock?.paths) && config.testLock.paths.length ? config.testLock.paths : DEFAULT_LOCK;
   if (!matchesAny(rel, globs)) return null;
   const entry = { at: new Date(now).toISOString(), file: rel, tool: input.tool_name, session: input.session_id ?? sessionId(), mode };
-  const waiver = findWaiver(root, config.cardDir || 'docs/tasks', now);
+  const waiver = cards.status === 'ready' && findWaiver(root, cards.dir, now);
   if (waiver) {
     log(root, { ...entry, action: 'waived', card: waiver.card, reason: waiver.reason });
     return { systemMessage: `harness 测试锁：${rel} 是锁定的测试，按 ${waiver.card} 的「改测试：${waiver.reason.slice(0, 40)}」放行（计入地基检查）` };
   }
-  const why = `${rel} 是锁定的测试（.harness.json testLock）。实现会话不改断言；要改测试请另开卡，或在当前任务卡里写一行「改测试：理由」（放行次数计入地基检查）。`;
+  const why = `${rel} 是锁定的测试（.harness.json testLock）。实现会话不改断言；要改测试请另开卡，或在当前任务卡里写一行「改测试：理由」（放行次数计入地基检查）。${cards.issue ? ` ${cards.issue}` : ''}`;
   if (mode === 'warn') {
     log(root, { ...entry, action: 'warned' });
     return { systemMessage: `harness 测试锁（只提示）：${why}`, hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: `harness 测试锁提示：${why}` } };

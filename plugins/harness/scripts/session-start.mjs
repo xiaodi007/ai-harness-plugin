@@ -3,12 +3,13 @@
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdtempSync, rmSync, mkdirSync, openSync, readSync, closeSync, statSync, readdirSync, existsSync, utimesSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
-import { dirname, resolve, basename } from 'node:path';
+import { dirname, resolve, basename, relative, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { foundationWarnings } from './foundation.mjs';
 import { pendingBriefs } from './briefs.mjs';
 import { latestMutation, mutationLine } from './mutate.mjs';
+import { existingCardDir, LEGACY_CARD_DIRS, resolveProject } from './project-scope.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const BOUNDARY = '只看得见经 multi-ai 记账的活；直接敲 codex 或别的机器上的活看不见';
@@ -99,7 +100,6 @@ function gitSection(cwd) {
 }
 
 // 回到现场：只从任务卡里摘几行，不整份读卡；卡片格式对不上的项目降级为一行说明。
-const CARD_DIRS = ['docs/协作/任务', 'docs/tasks', 'tasks'];
 const RECENT_DAYS = 3;
 const MAX_CARDS = 6;
 const LANES = 3;
@@ -140,7 +140,7 @@ const isCard = (name) => name.endsWith('.md') && name !== 'README.md' && !name.s
 // 近几天没动、却还标着 active/waiting 的卡：只读开头几 KB 判状态，按文件名倒序（新建的在前）。
 function staleCards(root, dir, recent) {
   return readdirSync(resolve(root, dir)).filter(isCard)
-    .map((name) => `${dir}/${name}`).filter((path) => !recent.includes(path))
+    .map((name) => join(dir, name)).filter((path) => !recent.includes(path))
     .filter((path) => readHead(resolve(root, path), STATUS_READ_LIMIT).split('\n').slice(0, 30).some((line) => ACTIVE_RE.test(line)))
     .sort().reverse();
 }
@@ -203,30 +203,27 @@ function parseCard(text) {
   return card;
 }
 
-function cardDir(root) {
-  for (const dir of CARD_DIRS) {
-    try { if (statSync(resolve(root, dir)).isDirectory()) return dir; } catch { /* 试下一个候选。 */ }
-  }
-  return null;
-}
-
 // 近期改过的卡，新的在前：有 git 时按未提交改动和近几天的提交，没有 git 时按文件修改时间。
-function recentCards(root, dir, inGit, now) {
+function recentCards(root, dir, gitRoot, now) {
   const order = [];
-  const add = (path) => { if (isCard(basename(path)) && !order.includes(path)) order.push(path); };
-  if (inGit) {
-    const status = git(root, ['-c', 'core.quotePath=false', 'status', '--porcelain', '-uall', '--', dir]);
+  const add = (path) => {
+    const card = gitRoot ? relative(root, resolve(gitRoot, path)) : path;
+    if (isCard(basename(card)) && !order.includes(card)) order.push(card);
+  };
+  if (gitRoot) {
+    const pathspec = relative(gitRoot, resolve(root, dir)) || '.';
+    const status = git(gitRoot, ['-c', 'core.quotePath=false', 'status', '--porcelain', '-uall', '--', pathspec]);
     if (status.status !== 0) throw new Error(status.stderr || `git 退出 ${status.status}`);
     for (const line of status.stdout.split('\n')) if (line.length > 3) add(line.slice(3).replace(/^.* -> /, ''));
     // 刚 init 还没有提交的仓，git log 会报错，只看未提交改动。
-    if (git(root, ['rev-parse', '--verify', '-q', 'HEAD']).status === 0) {
-      const log = git(root, ['-c', 'core.quotePath=false', 'log', `--since=${RECENT_DAYS}.days`, '--format=', '--name-only', '--', dir]);
+    if (git(gitRoot, ['rev-parse', '--verify', '-q', 'HEAD']).status === 0) {
+      const log = git(gitRoot, ['-c', 'core.quotePath=false', 'log', `--since=${RECENT_DAYS}.days`, '--format=', '--name-only', '--', pathspec]);
       if (log.status !== 0) throw new Error(log.stderr || `git 退出 ${log.status}`);
       for (const line of log.stdout.split('\n')) if (line) add(line);
     }
   } else {
     readdirSync(resolve(root, dir)).filter((name) => name.endsWith('.md'))
-      .map((name) => ({ path: `${dir}/${name}`, at: statSync(resolve(root, dir, name)).mtimeMs }))
+      .map((name) => ({ path: join(dir, name), at: statSync(resolve(root, dir, name)).mtimeMs }))
       .filter((item) => now - item.at < RECENT_DAYS * DAY).sort((a, b) => b.at - a.at).forEach((item) => add(item.path));
   }
   return order.filter((path) => existsSync(resolve(root, path)));
@@ -278,15 +275,17 @@ const askText = (card) => card.asks.length
 const cardName = (path) => basename(path, '.md').replace(/^\d{4}-\d{2}-\d{2}-/, '');
 
 // 返回给模型的全文和给维护者界面的三行摘要（等你几条、WIP 超没超、最该先做的一件）。
-function sceneParts(cwd, now = Date.now(), { file = DEFAULT_LEDGER() } = {}) {
+function sceneParts(cwd, now = Date.now(), { file = DEFAULT_LEDGER(), project } = {}) {
   try {
-    const probe = git(cwd, ['rev-parse', '--show-toplevel']);
-    const inGit = probe.status === 0 && Boolean(probe.stdout.trim());
-    const root = inGit ? probe.stdout.trim() : cwd;
-    const dir = cardDir(root);
-    if (!dir) return { text: `回到现场\n未找到任务卡目录（找过 ${CARD_DIRS.join('、')}），跳过`, summary: ['回到现场：未找到任务卡目录，跳过'] };
+    project ??= resolveProject(cwd);
+    const { root, gitRoot } = project;
+    const inGit = Boolean(gitRoot);
+    const dir = project.status === 'unconfigured' ? existingCardDir(root) : project.cards?.dir;
+    const issue = project.issue ?? project.cards?.issue;
+    if (issue) return { text: `回到现场\n${issue}`, summary: [`回到现场：${issue}`] };
+    if (!dir) return { text: `回到现场\n未找到任务卡目录（找过 ${LEGACY_CARD_DIRS.join('、')}），跳过`, summary: ['回到现场：未找到任务卡目录，跳过'] };
     const cards = [];
-    const recent = recentCards(root, dir, inGit, now);
+    const recent = recentCards(root, dir, gitRoot, now);
     for (const path of recent) {
       const card = parseCard(readHead(resolve(root, path)));
       if (card.status) cards.push({ ...card, path, name: cardName(path) });
@@ -299,7 +298,7 @@ function sceneParts(cwd, now = Date.now(), { file = DEFAULT_LEDGER() } = {}) {
     let lanesOpen = null;
     let wip;
     try {
-      lanesOpen = lanes(root, inGit, file, now);
+      lanesOpen = lanes(gitRoot ?? root, inGit, file, now);
       wip = `${lanesOpen.length > LANES ? 'WIP 超限' : 'WIP 未超'}：实施泳道 ${lanesOpen.length} 条（账本在跑的活＋有未合入改动的工作树），${lanesOpen.length > LANES ? `超过上限 ${LANES}` : `上限 ${LANES}`}`;
     } catch (error) { wip = `WIP 未知：${failure('泳道', error)}`; }
     const over = Boolean(lanesOpen && lanesOpen.length > LANES);
@@ -355,21 +354,18 @@ const sceneSection = (cwd, now) => sceneParts(cwd, now).text;
 
 const TOOLS = dirname(fileURLToPath(import.meta.url));
 // 本仓接入了（有 .harness.json 且没 optOut）才返回；顺带数待看的简报。
-function connected(cwd, now) {
+function connected(cwd, now, project) {
+  if (project.status !== 'configured') return null;
   try {
-    const probe = git(cwd, ['rev-parse', '--show-toplevel']);
-    const root = probe.status === 0 && probe.stdout.trim() ? probe.stdout.trim() : cwd;
-    const config = JSON.parse(readFileSync(resolve(root, '.harness.json'), 'utf8'));
-    if (config.optOut) return null;
     let mutation = null;
-    try { mutation = latestMutation(root); } catch { /* 读不了就不显示。 */ }
-    return { root, briefs: pendingBriefs(root, now), mutation };
+    try { mutation = latestMutation(project.gitRoot ?? project.root); } catch { /* 读不了就不显示。 */ }
+    return { briefs: pendingBriefs(cwd, now, project), mutation };
   } catch { return null; }
 }
 
 // 地基检查出错只降级成一句诊断，不影响回到现场。
-function foundationSafe(cwd, now) {
-  try { return foundationWarnings(cwd, new Date(now)); } catch (error) { return [failure('地基', error)]; }
+function foundationSafe(cwd, now, project) {
+  try { return foundationWarnings(cwd, new Date(now), project); } catch (error) { return [failure('地基', error)]; }
 }
 
 function compose(raw, { file = DEFAULT_LEDGER(), ledgerOnly = false, now = Date.now() } = {}) {
@@ -383,9 +379,14 @@ function compose(raw, { file = DEFAULT_LEDGER(), ledgerOnly = false, now = Date.
       cwd = input.cwd;
     }
   } catch (error) { diagnostic = failure('输入', error) + '\n'; }
-  const found = ledgerOnly ? null : sceneParts(cwd, now, { file });
-  const warnings = ledgerOnly ? [] : foundationSafe(cwd, now);
-  const linked = ledgerOnly ? null : connected(cwd, now);
+  const project = ledgerOnly ? null : resolveProject(cwd);
+  const found = ledgerOnly ? null : sceneParts(cwd, now, { file, project });
+  const warnings = ledgerOnly ? [] : foundationSafe(cwd, now, project);
+  const linked = ledgerOnly ? null : connected(cwd, now, project);
+  if (project?.status === 'configured' && project.config.cardDir === undefined) {
+    const previous = existingCardDir(project.root);
+    if (previous && previous !== project.cards.dir) warnings.push(`已接入仓的 cardDir 默认为 docs/tasks，如需继续读取 ${previous}，请在 .harness.json 显式配置`);
+  }
   const briefs = linked ? linked.briefs : 0;
   const notes = [...warnings.map((line) => `⚠ ${line}`), ...(briefs ? [`ℹ 上次看简报以来 ${briefs} 张卡完成：/harness:brief`] : [])];
   // 接入了的仓告诉模型工具在哪（插件升级后目录会变，不能写死进项目指令）。
@@ -575,7 +576,7 @@ function selfTest() {
       writeFileSync(resolve(loose, 'old.md'), active('active', ''));
       utimesSync(resolve(loose, 'old.md'), (now - 10 * DAY) / 1000, (now - 10 * DAY) / 1000);
       assert.deepEqual(recentCards(resolve(tmp, 'loose'), 'docs/tasks', false, now), ['docs/tasks/new.md']);
-      assert.match(sceneSection(resolve(tmp, 'missing'), now), /harness：任务卡读取失败/);
+      assert.match(sceneSection(resolve(tmp, 'missing'), now), /项目范围读不了：ENOENT/);
     });
     check('回到现场长度：超过 6 张截断、卡只读开头 256KB、整体不超上限（仓里还没有提交）', () => {
       const many = makeRepo('many');
@@ -680,7 +681,7 @@ function selfTest() {
       const ledger = hookOutput('{}', { file, ledgerOnly: true });
       assert.throws(() => JSON.parse(ledger)); assert.match(ledger, /^在跑的外部活/);
     });
-    check('地基告警：有代码没接入时摘要多一行 ⚠ 且排第一、全文带地基段；optOut 后回到三行；ledger-only 不带', () => {
+    check('地基告警排第一；optOut 后跳过卡扫描；ledger-only 不读配置', () => {
       const repo = makeRepo('found');
       repo.put('2026-01-01-甲.md', active('active', '## 交接\n\n- 等你：推不推\n'), now - 3600000);
       writeFileSync(resolve(repo.root, 'app.py'), 'x = 1\n');
@@ -692,7 +693,7 @@ function selfTest() {
       assert.doesNotMatch(hookOutput(JSON.stringify({ cwd: repo.root }), { file, ledgerOnly: true }), /地基|未接入/);
       writeFileSync(resolve(repo.root, '.harness.json'), '{"optOut": true}');
       const quiet = JSON.parse(hookOutput(JSON.stringify({ cwd: repo.root }), { file }));
-      assert.equal(quiet.systemMessage.split('\n').length, 3); assert.doesNotMatch(quiet.hookSpecificOutput.additionalContext, /\n地基\n/);
+      assert.match(quiet.systemMessage, /optOut/); assert.doesNotMatch(quiet.hookSpecificOutput.additionalContext, /\n地基\n|推不推/);
     });
     check('接入后：全文带 harness 工具目录；有新完成的卡时摘要多一行 ℹ 待看简报', () => {
       const repo = makeRepo('linked');
@@ -721,7 +722,7 @@ function selfTest() {
     check('跨月、跨时区：归档告警在未读简报之前，归档按本地月份判断', () => {
       const { root } = makeRepo('month-end');
       mkdirSync(resolve(root, 'docs/tasks'), { recursive: true });
-      writeFileSync(resolve(root, '.harness.json'), '{}');
+      writeFileSync(resolve(root, '.harness.json'), '{"cardDir":"docs/tasks"}');
       writeFileSync(resolve(root, 'AGENTS.md'), 'a\n');
       writeFileSync(resolve(root, 'DECISIONS.md'), 'd\n');
       const now = Date.parse('2026-12-31T23:30:00Z');

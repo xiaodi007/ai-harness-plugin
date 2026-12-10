@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { readInvariants, checkInvariants } from './invariants.mjs';
 import { verifyReceipt, writeReceipt, loadReceipt, RECEIPT_ID } from './receipt.mjs';
 import { updateBaseline, SYSTEM_FILE } from './invariants.mjs';
+import { resolveProject } from './project-scope.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const LEVELS = ['已发现', '已设计', '已落地', '已验证', '未验证'];
@@ -197,27 +198,6 @@ export function checkCardInRepo(text, root, config = {}, warnings = null) {
   return problems;
 }
 
-function readConfig(root) {
-  try { return JSON.parse(readFileSync(resolve(root, '.harness.json'), 'utf8')); } catch { return null; }
-}
-
-function gitRoot(cwd) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  const result = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', env: { ...env, GIT_OPTIONAL_LOCKS: '0' } });
-  return result.status === 0 && result.stdout.trim() ? result.stdout.trim() : null;
-}
-
-// 从 cwd 往上找 .harness.json，最远到 git 仓根（没有 git 就到文件系统根）；找不到返回 null。
-export function harnessRoot(cwd) {
-  const stop = gitRoot(cwd);
-  let dir = resolve(cwd);
-  for (;;) {
-    if (existsSync(resolve(dir, '.harness.json'))) return dir;
-    if (dir === stop || dirname(dir) === dir) return null;
-    dir = dirname(dir);
-  }
-}
-
 // 近几小时改过、且状态是 done 的卡；只看卡目录顶层，archive 里的不管。
 export function recentDoneCards(root, dir, now = Date.now(), hours = STOP_WINDOW_HOURS) {
   const base = resolve(root, dir);
@@ -247,12 +227,14 @@ function saveState(session, state) {
 // Stop 钩子：只对接入了的仓（有 .harness.json）生效；同一张卡每会话只拦一次；stop_hook_active 时只提示。
 export function stopDecision(input, now = Date.now()) {
   const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
-  const root = harnessRoot(cwd);
-  const config = root && readConfig(root);
-  if (!config || config.optOut) return null;
+  const project = resolveProject(cwd);
+  if (project.status === 'invalid') return { systemMessage: project.issue };
+  if (project.status !== 'configured') return null;
+  const { root, config, cards } = project;
   const mode = config.checks?.cardOnDone ?? 'block';
   if (mode === 'off') return null;
-  const dir = config.cardDir || 'docs/tasks';
+  if (cards.status !== 'ready') return { systemMessage: cards.issue };
+  const dir = cards.dir;
   const failing = [];
   const notes = [];
   for (const path of recentDoneCards(root, dir, now)) {
@@ -260,21 +242,21 @@ export function stopDecision(input, now = Date.now()) {
     if (exemption(text)) continue;
     const warnings = [];
     const problems = checkCardInRepo(text, root, config, warnings);
-    if (problems.length) failing.push({ card: relative(root, path), problems });
-    else if (warnings.length) notes.push({ card: relative(root, path), warnings });
+    if (problems.length) failing.push({ path, card: relative(root, path), problems });
+    else if (warnings.length) notes.push({ path, card: relative(root, path), warnings });
   }
   const state = loadState(input.session_id);
   // 只提示不拦的（红绿 warn）：同一张卡每会话提示一次，免得每轮 Stop 都响。
-  const freshNotes = notes.filter(({ card }) => !(state.warned ?? []).includes(card));
+  const freshNotes = notes.filter(({ path }) => !(state.warned ?? []).includes(path));
   if (!failing.length) {
     if (!freshNotes.length) return null;
-    saveState(input.session_id, { ...state, warned: [...(state.warned ?? []), ...freshNotes.map(({ card }) => card)] });
+    saveState(input.session_id, { ...state, warned: [...(state.warned ?? []), ...freshNotes.map(({ path }) => path)] });
     return { systemMessage: `harness 交付提示（不拦）：${freshNotes.map(({ card, warnings }) => `${card}：${warnings.join('、')}`).join('；')}` };
   }
   const describe = failing.map(({ card, problems }) => `${card}：缺 ${problems.join('、')}`).join('\n');
-  const fresh = failing.filter(({ card }) => !state.blocked.includes(card));
+  const fresh = failing.filter(({ path }) => !state.blocked.includes(path));
   if (mode === 'block' && !input.stop_hook_active && fresh.length) {
-    saveState(input.session_id, { ...state, blocked: [...state.blocked, ...fresh.map(({ card }) => card)] });
+    saveState(input.session_id, { ...state, blocked: [...state.blocked, ...fresh.map(({ path }) => path)] });
     return { decision: 'block', reason: `任务卡改成 done，但交付校验没过（harness，每张卡只拦一次）：\n${describe}\n必填项补全；不变量新命中改去调权威实现或在例外列登记；回执对不上就重跑 receipt。确实不适用就在卡里写一行「校验豁免：理由」。模板见 ${dir}/_模板.md。` };
   }
   return { systemMessage: `harness 交付校验：${describe.replace(/\n/g, '；')}` };
@@ -550,12 +532,14 @@ if (self && process.argv.includes('--self-test')) {
   for (const file of files) {
     const text = readFileSync(file, 'utf8');
     const why = exemption(text);
-    const root = harnessRoot(dirname(resolve(file)));
+    const project = resolveProject(dirname(resolve(file)));
     const warnings = [];
-    const problems = why ? [] : checkCardInRepo(text, root, root ? readConfig(root) ?? {} : {}, warnings);
+    if (project.status === 'invalid') warnings.push(project.issue);
+    const problems = why ? [] : project.status === 'configured'
+      ? checkCardInRepo(text, project.root, project.config, warnings) : checkCard(text);
     if (problems.length) red = true;
     console.log(problems.length ? `✗ ${file}：缺 ${problems.join('、')}` : `✓ ${file}${why ? `（豁免：${why}）` : ''}`);
-    for (const line of problems.length ? [] : warnings) console.log(`  ⚠ ${line}（只提示，不算红）`);
+    for (const line of warnings) console.log(`  ⚠ ${line}（只提示，不算红）`);
   }
   process.exit(red ? 1 : 0);
 }

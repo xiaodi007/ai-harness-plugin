@@ -29,7 +29,7 @@ const SESSION = [
   ['没有卡目录不降级', '    if (!dir) return { text:', '    if (false) return { text:'],
   ['卡整份读', 'const CARD_READ_LIMIT = 256 * 1024;', 'const CARD_READ_LIMIT = 1024 * 1024;'],
   ['不截断到 6 张', 'const MAX_CARDS = 6;', 'const MAX_CARDS = 20;'],
-  ['没有提交的仓照跑 git log', "git(root, ['rev-parse', '--verify', '-q', 'HEAD']).status === 0", 'true'],
+  ['没有提交的仓照跑 git log', "git(gitRoot, ['rev-parse', '--verify', '-q', 'HEAD']).status === 0", 'true'],
   ['ledger-only 也带回到现场', 'ledgerOnly ? diagnostic + clip2(ledgerSection(file, now), 1600)', 'ledgerOnly ? diagnostic + sceneSection(cwd, now) + clip2(ledgerSection(file, now), 1600)'],
   ['维护者定不优先于猜的', 'if (marked) card.decision', 'if (false) card.decision'],
   ['写明的已定也标猜', '{ ...marked, guess: false }', '{ ...marked, guess: true }'],
@@ -53,7 +53,7 @@ const SESSION = [
   ['先做不看走查', ': todo.length ? `先做：', ': false ? `先做：'],
   ['先做不提关卡', ": stale.length ? '先做：", ": false ? '先做："],
   ['先做不提泳道超限', ': over ? `先做：实施泳道', ': false ? `先做：实施泳道'],
-  ['WIP 数卡', 'lanesOpen = lanes(root, inGit, file, now);', 'lanesOpen = cards.map((card) => ({ text: card.name }));'],
+  ['WIP 数卡', 'lanesOpen = lanes(gitRoot ?? root, inGit, file, now);', 'lanesOpen = cards.map((card) => ({ text: card.name }));'],
   ['不数未合入提交的工作树', 'index > 0 && base && tree.head ?', 'false ?'],
   ['不数有未提交改动的工作树', 'const dirty = status.status === 0 ?', 'const dirty = false ?'],
   ['不数账本在跑的活', "if (job.status !== 'running') continue;", 'continue;'],
@@ -68,7 +68,7 @@ const SESSION = [
   ['unknown 也按 12 小时', "job.status === 'lost' ? LOST_HOURS", "job.status !== 'running' ? LOST_HOURS"],
   ['地基告警不进摘要', "...(warnings.length ? [`⚠ ${warnings.join('；')}`] : [])", '...[]'],
   ['地基告警不进全文', 'diagnostic + foundation + clip2(found.text', 'diagnostic + clip2(found.text'],
-  ['ledger-only 也查地基', 'const warnings = ledgerOnly ? [] : foundationSafe(cwd, now);', 'const warnings = foundationSafe(cwd, now);'],
+  ['ledger-only 也查地基', 'const warnings = ledgerOnly ? [] : foundationSafe(cwd, now, project);', 'const warnings = foundationSafe(cwd, now, project ?? resolveProject(cwd));'],
 ];
 
 const CARD = [
@@ -85,9 +85,9 @@ const CARD = [
   ['注释里的也算', ".replace(/<!--[\\s\\S]*?-->/g, '')", ''],
   ['豁免不看理由', 'if (match && filled(match[1])) return match[1].trim();', 'if (match) return match[1].trim();'],
   ['豁免的卡也拦', 'if (exemption(text)) continue;', ''],
-  ['未接入也拦', 'const root = harnessRoot(cwd);\n  const config = root && readConfig(root);', 'const root = harnessRoot(cwd) ?? cwd;\n  const config = readConfig(root) ?? {};'],
+  ['未接入也拦', 'const project = resolveProject(cwd);', "const scope = resolveProject(cwd);\n  const project = scope.status === 'unconfigured' ? { root: cwd, status: 'configured', config: {}, cards: { dir: 'docs/tasks', status: 'ready' } } : scope;"],
   ['off 也管', "if (mode === 'off') return null;", ''],
-  ['每次都拦', '.filter(({ card }) => !state.blocked.includes(card))', ''],
+  ['每次都拦', '.filter(({ path }) => !state.blocked.includes(path))', ''],
   ['stop_hook_active 也拦', "if (mode === 'block' && !input.stop_hook_active && fresh.length)", "if (mode === 'block' && fresh.length)"],
   ['warn 也拦', "if (mode === 'block' && !input.stop_hook_active", "if (!input.stop_hook_active"],
   ['旧卡也扫', 'now - stat.mtimeMs > hours * 3600000', 'false'],
@@ -97,8 +97,8 @@ const CARD = [
 
 const FOUNDATION = [
   ['纯文档仓也报未接入', "!/\\.(md|markdown|txt)$/i.test(path) && ", ''],
-  ['没代码也报', "return hasCode(root) ? ['本仓未接入", "return true ? ['本仓未接入"],
-  ['optOut 也报', 'if (config.optOut) return [];', ''],
+  ['没代码也报', "return gitRoot && hasCode(root) ? ['本仓未接入", "return gitRoot ? ['本仓未接入"],
+  ['optOut 也报', "if (project.status === 'opt-out') return [];", "if (project.status === 'opt-out') return ['本仓未接入方法论'];"],
   ['不报缺文件', "if (missing.length) warnings.push(", 'if (false) warnings.push('],
   ['不查 AGENTS 行数', 'if (lines > budgets.agentsLines)', 'if (false)'],
   ['不查 DECISIONS 体积', 'if (kb > budgets.decisionsKB)', 'if (false)'],
@@ -112,11 +112,11 @@ const FOUNDATION = [
 ];
 
 const INIT = [
-  ['覆盖已有文件', 'if (existsSync(path)) { kept.push(target); continue; }', ''],
-  ['不沿用已有卡目录', 'cardDir || existingCardDir(root) || CARD_DEFAULT', 'cardDir || CARD_DEFAULT'],
-  ['不沿用已有决策文件', 'existingDecisionsFile(root) || DECISIONS_DEFAULT', 'DECISIONS_DEFAULT'],
+  ['覆盖已有文件', "writeFileSync(path, text, { flag: 'wx' });", 'writeFileSync(path, text);'],
+  ['不沿用已有卡目录', "cardDir ?? existingCardDir(root, [DEFAULT_CARD_DIR, 'docs/协作/任务', 'tasks']) ?? DEFAULT_CARD_DIR", 'cardDir ?? DEFAULT_CARD_DIR'],
+  ['不沿用已有决策文件', 'existingDecisionsFile(root, config) || DECISIONS_DEFAULT', 'DECISIONS_DEFAULT'],
   ['配置不写决策路径', '`"decisionsFile": ${JSON.stringify(decisions)}`', '`"decisionsFile": "${DECISIONS_DEFAULT}"`'],
-  ['dry-run 也写', 'if (!dryRun) { mkdirSync', 'if (true) { mkdirSync'],
+  ['dry-run 也写', 'if (!dryRun) {\n      mkdirSync', 'if (true) {\n      mkdirSync'],
   ['不提示 CLAUDE.md', "if (!/^@AGENTS\\.md\\s*$/m.test(text)) advice.push(", 'if (false) advice.push('],
   ['不带出熵建议', "if (!dryRun) advice.push(...foundationWarnings(root)", 'if (false) advice.push(...foundationWarnings(root)'],
 ];
@@ -166,9 +166,9 @@ const BRIEFS = [
   ['模板也算', "|| name.startsWith('_') || stat.mtimeMs < since) continue;", '|| stat.mtimeMs < since) continue;'],
   ['不按时间过滤', '|| stat.mtimeMs < since) continue;', ') continue;'],
   ['不排序', 'return out.sort((a, b) => b.at - a.at);', 'return out;'],
-  ['未接入也报', "if (!existsSync(resolve(root, '.harness.json'))) return 0;", ''],
+  ['未接入也报', "if (project.status !== 'configured' || project.cards.status !== 'ready') return 0;\n  const { root, cards } = project;", "if (project.issue || project.cards?.issue) return 0;\n  const { root, cards = { dir: DEFAULT_CARD_DIR } } = project;"],
   ['缺字段不标', "lines.push(`- ${field}：${b[field] || '⚠ 没写'}`)", "lines.push(`- ${field}：${b[field] || ''}`)"],
-  ['标记不生效', 'writeFileSync(resolve(root, SEEN_FILE), String(now));', ''],
+  ['标记不生效', 'writeFileSync(path, String(now));', ''],
 ];
 
 CARD.push(
@@ -198,7 +198,7 @@ FOUNDATION.push(
 SESSION.push(
   ['不报待看简报', '...(briefs ? [`ℹ 上次看简报以来 ${briefs} 张卡完成：/harness:brief`] : [])];\n  return', '];\n  return'],
   ['不给工具目录', 'if (linked) notes.push(`harness 工具', 'if (false) notes.push(`harness 工具'],
-  ['optOut 也算接入', 'if (config.optOut) return null;\n    let mutation = null;', 'let mutation = null;'],
+  ['optOut 也算接入', "if (project.status !== 'configured') return null;", "if (project.status !== 'configured' && project.status !== 'opt-out') return null;"],
 );
 
 // 0.8.0：测试锁、红绿回执、变异信号。
@@ -223,7 +223,7 @@ CARD.push(
   ['红绿默认 require', "config.checks?.redGreen ?? 'warn'", "config.checks?.redGreen ?? 'require'"],
   ['同行红绿也按校准报', 'const red = Boolean(own?.expectFail) && greens.includes(commandKey(own));', 'const red = false;'],
   ['同行没有绿也按红核对', 'const red = Boolean(own?.expectFail) && greens.includes(commandKey(own));', 'const red = Boolean(own?.expectFail);'],
-  ['红绿提示每轮都响', '.filter(({ card }) => !(state.warned ?? []).includes(card))', ''],
+  ['红绿提示每轮都响', '.filter(({ path }) => !(state.warned ?? []).includes(path))', ''],
   ['红绿 warn 不提示', 'if (!freshNotes.length) return null;', 'return null;'],
 );
 
@@ -232,7 +232,7 @@ const TEST_LOCK = [
   ['** 只认一层', "if (glob[i + 1] === '/') { i++; out += '(?:.*/)?'; } else out += '.*';", "out += '[^/]*';"],
   ['* 跨目录', "else if (c === '*') out += '[^/]*';", "else if (c === '*') out += '.*';"],
   ['glob 不锚定', 'return new RegExp(`^${out}$`);', 'return new RegExp(out);'],
-  ['optOut 也管', 'if (!config || config.optOut) return null;', 'if (!config) return null;'],
+  ['optOut 也管', "if (project.status !== 'configured') return null;\n  const { root, config, cards } = project;", "if (!project.config) return null;\n  const { root, config, cards = { status: 'missing' } } = project;"],
   ['没配 testLock 也管', "if (mode !== 'block' && mode !== 'warn') return null;", ''],
   ['自定义 paths 不生效', 'config.testLock.paths : DEFAULT_LOCK', 'DEFAULT_LOCK : DEFAULT_LOCK'],
   ['不认放行', '  if (waiver) {', '  if (false) {'],
