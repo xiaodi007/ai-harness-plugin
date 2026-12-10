@@ -39,7 +39,7 @@
 
 | 脚本 | 用途 |
 |---|---|
-| `receipt.mjs [--expect-fail] -- <命令>` | 跑测试命令并生成**执行回执**（`.harness/receipts/R-….json`）：记录真实退出码，解析 vitest、jest、pytest、unittest、cargo、node:test、`go test -v` 的通过 / 失败 / 跳过数，并标出异常（0 用例、跳过过半、退出 0 却有失败）。改前跑出红回执、改后跑出绿回执，两张配成一对，就能证明这条测试测到了这次修复 |
+| `receipt.mjs [--root <目录>] [--expect-fail] [--result-summary] -- <命令>` | 将真实退出码、检查计数和异常写入所选项目的 `.harness/receipts/`。从 Git 根可用 `--root apps/web` 在子项目执行。红绿配对要求已确认的检查失败、相同 argv 和项目内相对目录，以及红结束后再开始绿。[回执协议](docs/REFERENCE.md) |
 | `card-check.mjs <卡…>` | 手动跑交付校验，有缺项时退出 1 |
 | `invariants.mjs check \| baseline \| consumers ID` | 检查不变量表，扫重复实现；基线只许收缩 |
 | `mutate.mjs [--base REF] [--dry-run]` | 对改动文件跑**变异测试信号**：调用你配置的引擎（Stryker、mutmut、cargo-mutants 等），记录分数，不拦任何操作 |
@@ -71,7 +71,7 @@ claude --plugin-dir ./plugins/harness
 ## 快速上手
 
 1. 在项目里打开 Claude Code，运行 `/harness:init`。它会先预演要建哪些文件，等你同意后才落盘，而且只补缺的。
-2. 每个非单步的改动都配一张**任务卡**，放在卡目录里（默认 `docs/tasks/`，已有的 `docs/协作/任务`、`tasks/` 也认）。从 `_模板.md` 起草，卡里包括契约、影响面扫描、证据、简报和交接。
+2. 每个非单步的改动都配一张**任务卡**，放在 `.harness.json` 指定的目录里（默认 `docs/tasks/`）。从 `_模板.md` 起草，写清契约、影响面、证据和交接。五行简报从卡内事实生成，可逐行覆写。
 3. 测试通过回执来跑，证据才核对得了：
 
    ```sh
@@ -85,6 +85,8 @@ claude --plugin-dir ./plugins/harness
 没有 `.harness.json` 的仓库不启用交付校验、测试锁和地基检查。SessionStart 照常显示账本和未提交改动；有代码的 git 仓库还会多一行「本仓未接入方法论」。
 
 ## 配置：`.harness.json`
+
+从入口目录向上查找最近的 `.harness.json`，在 Git 仓内以当前工作树根为界。编辑钩子按实际目标文件所属项目选择配置。`cardDir` 以该配置所在目录为基准，须在项目范围内。最近配置损坏或 `optOut` 时到此为止。首次接入可沿用已有的 `docs/tasks`、`docs/协作/任务` 或 `tasks`。已接入时，显式传入的 `--card-dir` 须与当前配置一致。
 
 ```json
 {
@@ -109,6 +111,7 @@ claude --plugin-dir ./plugins/harness
 | `checks.foundation` | `warn` · `off` |
 | `checks.receipts` | `cite`（引用了的回执才核对）· `require`（每条 `[已验证]` 都要带回执或写「人工：…」）· `off` |
 | `checks.redGreen` | `warn` · `require` · `off` |
+| `receiptScope.exclude` | 相对配置根的精确产物文件路径列表。回执时效仅提示。 |
 | `checks.testLock` | `block` · `warn` · `off` |
 | `mutation.command` | 例如 `npx stryker run --mutate {files,}`；`{files}`、`{files,}` 会替换成改动文件列表 |
 
@@ -131,7 +134,7 @@ claude --plugin-dir ./plugins/harness
 sh scripts/test.sh
 ```
 
-这条命令会跑每个脚本的 `--self-test`。接着 `scripts/mutation-check.mjs` 打约 210 处定点变异，每一处都必须恰好让一个自测变红，以此证明这些用例真能失败。本机有 `claude` CLI 时还会跑 `claude plugin validate`。所有临时文件都建在工作树里，跑完清理。
+这条命令会跑脚本自测，并用正常与损坏载荷检查四个已配置的钩子。定点变异必须成功注入、通过语法检查，并触发自测断言失败。`sh scripts/test.sh --quick` 跳过完整变异扫描。本机有 `claude` CLI 时，还会校验插件和 marketplace。临时夹具都在工作树里，跑完清理。
 
 目录结构：
 

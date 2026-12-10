@@ -41,7 +41,7 @@ These scripts live in `plugins/harness/scripts/` and run with `node`:
 
 | Script | Use |
 |---|---|
-| `receipt.mjs [--expect-fail] -- <cmd>` | Runs a test command and writes an **execution receipt** (`.harness/receipts/R-….json`): real exit code, pass/fail/skip counts parsed from vitest, jest, pytest, unittest, cargo, node:test and `go test -v`, plus anomalies such as zero tests, mostly skipped, or exit 0 with failures. Pair a red receipt (before the fix) with a green one (after) to prove that the test covers the fix |
+| `receipt.mjs [--root <directory>] [--expect-fail] [--result-summary] -- <cmd>` | Records the real exit code, test counts and anomalies in the selected project’s `.harness/receipts/`. Use `--root apps/web` from the Git root to run in a nested project. A red/green pair needs confirmed check failures, matching argv and project-relative working directories, and a red run that finishes before green starts. [Receipt protocol](docs/REFERENCE.md) |
 | `card-check.mjs <card…>` | Runs the delivery check by hand (exits 1 when something is missing) |
 | `invariants.mjs check \| baseline \| consumers ID` | Checks the invariant table and scans for duplicate implementations against a baseline that is only allowed to shrink |
 | `mutate.mjs [--base REF] [--dry-run]` | **Mutation signal** on changed files. It calls the engine you configure (Stryker, mutmut, cargo-mutants, …), records the score, and never blocks anything |
@@ -73,7 +73,7 @@ claude --plugin-dir ./plugins/harness
 ## Quick start
 
 1. Open Claude Code in your project and run `/harness:init`. It previews what it will create, waits for your OK, and only adds missing files.
-2. Keep one **task card** per non-trivial change in the card directory (`docs/tasks/` by default; `docs/协作/任务` and `tasks/` are picked up as well). Start from `_模板.md`. A card has a contract, a scope scan, evidence, a brief and a handoff.
+2. Keep one **task card** per non-trivial change in the directory selected by `.harness.json` (`docs/tasks/` by default). Start from `_模板.md` and write the contract, scope scan, evidence and handoff. The five-line brief is generated from the card, with optional overrides for individual fields.
 3. Run tests through receipts so that evidence can be checked:
 
    ```sh
@@ -87,6 +87,8 @@ claude --plugin-dir ./plugins/harness
 In repos without `.harness.json`, the delivery check, test lock and foundation checks stay off. SessionStart still shows the ledger and uncommitted changes, plus a one-line "not onboarded" notice for git repos that contain code.
 
 ## Configuration: `.harness.json`
+
+The nearest `.harness.json` governs the project. Within Git, discovery stops at the current worktree root. The editing hook starts from the file being edited, so a write into another project uses that project's config. `cardDir` is relative to the directory containing the selected config and must stay within that project. A broken config or `optOut` stops discovery at that scope. When onboarding for the first time, `init` can reuse an existing `docs/tasks`, `docs/协作/任务`, or `tasks` directory. An existing config must agree with any explicit `--card-dir` argument.
 
 ```json
 {
@@ -111,6 +113,7 @@ In repos without `.harness.json`, the delivery check, test lock and foundation c
 | `checks.foundation` | `warn` · `off` |
 | `checks.receipts` | `cite` (check receipts that are cited) · `require` (every `[已验证]`, i.e. "verified", line needs a receipt or `人工：…`, i.e. "manual: …") · `off` |
 | `checks.redGreen` | `warn` · `require` · `off` |
+| `receiptScope.exclude` | Exact paths to generated files, relative to the configuration root. Receipt freshness is advisory. |
 | `checks.testLock` | `block` · `warn` · `off` |
 | `mutation.command` | e.g. `npx stryker run --mutate {files,}`. `{files}` and `{files,}` expand to the changed files |
 
@@ -133,7 +136,7 @@ Environment variables:
 sh scripts/test.sh
 ```
 
-This runs every script's `--self-test`. `scripts/mutation-check.mjs` then applies about 210 targeted mutations, and each one must turn exactly one self-test red, which shows the tests can fail. If the `claude` CLI is present, it also runs `claude plugin validate`. All temporary files stay inside the worktree.
+This runs the script self-tests and checks each configured hook with valid and malformed input. The targeted mutation sweep counts only mutations that apply successfully, pass syntax checking, and trigger a self-test assertion. Use `sh scripts/test.sh --quick` to skip the full sweep. If the `claude` CLI is present, the runner also validates the plugin and marketplace. Temporary fixtures stay inside the worktree.
 
 Layout:
 
