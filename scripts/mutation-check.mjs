@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// 自测的变异检查：每条变异必须真打上，并让对应脚本的自测变红；否则说明那条用例一开始就是绿的。
+// 自测的变异检查：只有成功注入且使自测断言失败的变异才算被检出。
+import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -29,7 +30,7 @@ const SESSION = [
   ['卡整份读', 'const CARD_READ_LIMIT = 256 * 1024;', 'const CARD_READ_LIMIT = 1024 * 1024;'],
   ['不截断到 6 张', 'const MAX_CARDS = 6;', 'const MAX_CARDS = 20;'],
   ['没有提交的仓照跑 git log', "git(root, ['rev-parse', '--verify', '-q', 'HEAD']).status === 0", 'true'],
-  ['ledger-only 也带回到现场', 'ledgerOnly ? diagnostic + clip2(ledgerSection(file), 1600)', 'ledgerOnly ? diagnostic + sceneSection(cwd) + clip2(ledgerSection(file), 1600)'],
+  ['ledger-only 也带回到现场', 'ledgerOnly ? diagnostic + clip2(ledgerSection(file, now), 1600)', 'ledgerOnly ? diagnostic + sceneSection(cwd, now) + clip2(ledgerSection(file, now), 1600)'],
   ['维护者定不优先于猜的', 'if (marked) card.decision', 'if (false) card.decision'],
   ['写明的已定也标猜', '{ ...marked, guess: false }', '{ ...marked, guess: true }'],
   ['取第一条维护者定', 'if (mark && plain(mark[3])) marked =', 'if (mark && plain(mark[3]) && !marked) marked ='],
@@ -67,16 +68,16 @@ const SESSION = [
   ['unknown 也按 12 小时', "job.status === 'lost' ? LOST_HOURS", "job.status !== 'running' ? LOST_HOURS"],
   ['地基告警不进摘要', "...(warnings.length ? [`⚠ ${warnings.join('；')}`] : [])", '...[]'],
   ['地基告警不进全文', 'diagnostic + foundation + clip2(found.text', 'diagnostic + clip2(found.text'],
-  ['ledger-only 也查地基', 'const warnings = ledgerOnly ? [] : foundationSafe(cwd);', 'const warnings = foundationSafe(cwd);'],
+  ['ledger-only 也查地基', 'const warnings = ledgerOnly ? [] : foundationSafe(cwd, now);', 'const warnings = foundationSafe(cwd, now);'],
 ];
 
 const CARD = [
   ['占位当作已填', "const filled = (value) => Boolean(value) && !PLACEHOLDER.test(value.trim());", 'const filled = (value) => Boolean(value);'],
   ['不查保住什么', "['验收剧本', '改什么', '保住什么']", "['验收剧本', '改什么']"],
-  ['不适用不要理由', "else if (/^不适用/.test(scan) && ", 'else if (false && '],
-  ['同类扫描不限字数', 'else if ([...scan].length < MIN_SCAN)', 'else if (false)'],
+  ['不适用不要理由', "if (/^不适用/.test(value) && ", 'if (false && '],
+  ['同类扫描不限字数', 'if ([...value].length < MIN_SCAN)', 'if (false)'],
   ['判定两个都写也算', 'if (root === sample)', 'if (!root && !sample)'],
-  ['证据不看等级', "if (!levels.length) problems.push('证据（没有带等级的条目）');", ''],
+  ['不报告缺少证据等级', "if (!levels.length) problems.push('证据（没有带等级的条目）');", 'if (!levels.length) {}'],
   ['只有已落地也算', "else if (!levels.includes('已验证') && !levels.includes('未验证'))", 'else if (false)'],
   ['不查类别债节', "if (findSection(map, '类别债') === undefined)", 'if (false)'],
   ['不查别重做', "if (!filled(field(map, '交接', '别重做')))", 'if (false)'],
@@ -84,7 +85,7 @@ const CARD = [
   ['注释里的也算', ".replace(/<!--[\\s\\S]*?-->/g, '')", ''],
   ['豁免不看理由', 'if (match && filled(match[1])) return match[1].trim();', 'if (match) return match[1].trim();'],
   ['豁免的卡也拦', 'if (exemption(text)) continue;', ''],
-  ['未接入也拦', 'if (!config || config.optOut) return null;', 'if (false) return null;'],
+  ['未接入也拦', 'const root = harnessRoot(cwd);\n  const config = root && readConfig(root);', 'const root = harnessRoot(cwd) ?? cwd;\n  const config = readConfig(root) ?? {};'],
   ['off 也管', "if (mode === 'off') return null;", ''],
   ['每次都拦', '.filter(({ card }) => !state.blocked.includes(card))', ''],
   ['stop_hook_active 也拦', "if (mode === 'block' && !input.stop_hook_active && fresh.length)", "if (mode === 'block' && fresh.length)"],
@@ -146,7 +147,7 @@ const RECEIPT = [
   ['unittest 不扣跳过', 'passed: Number(m[1]) - skipped - failed', 'passed: Number(m[1])'],
   ['go 不认', 'if (go.passed + go.failed + go.skipped) return', 'if (false) return'],
   ['不去 ANSI', "replace(/\\x1b\\[[0-9;]*[A-Za-z]/g, '')", "replace(/$^/g, '')"],
-  ['0 用例不报', "if (total === 0) out.push('跑了 0 个用例');", ''],
+  ['0 用例不报', "if (total === 0) out.push('跑了 0 个用例');", 'if (total === 0) {}'],
   ['跳过过半不报', 'else if (counts.skipped * 2 > total)', 'else if (false)'],
   ['退出 0 有失败不报', 'if (exit === 0 && counts.failed > 0)', 'if (false)'],
   ['FAIL 行不报', "if (exit === 0 && !counts?.failed && /^\\s*(?:FAIL|FAILED)\\b/m.test(strip(output)))", 'if (false)'],
@@ -217,7 +218,7 @@ CARD.push(
   ['红回执不当红核对', 'verifyReceipt(root, red.id, { red: true })', 'verifyReceipt(root, red.id)'],
   ['同一提交都干净不报', 'if (r.head && r.head === g.head && r.dirty === false && g.dirty === false)', 'if (false)'],
   ['多对只看第一对', '    if (!problems.length) return [];\n    first ??= problems;', '    return problems;'],
-  ['红绿 warn 也拦', "if (redGreenMode === 'require') problems.push(...found);", 'problems.push(...found);'],
+  ['红绿 warn 也拦', "if (redGreenMode === 'require') problems.push(...found);", "if (redGreenMode === 'require' || redGreenMode === 'warn') problems.push(...found);"],
   ['红绿 off 也查', "if (redGreenMode !== 'off') {", 'if (true) {'],
   ['红绿默认 require', "config.checks?.redGreen ?? 'warn'", "config.checks?.redGreen ?? 'require'"],
   ['同行红绿也按校准报', 'const red = Boolean(own?.expectFail) && greens.includes(commandKey(own));', 'const red = false;'],
@@ -271,27 +272,95 @@ BRIEFS.push(['简报不带变异信号', "if (mutation) lines.push('---'", "if (
 const TARGETS = [['session-start.mjs', SESSION], ['card-check.mjs', CARD], ['foundation.mjs', FOUNDATION], ['init.mjs', INIT],
   ['invariants.mjs', INVARIANTS], ['receipt.mjs', RECEIPT], ['briefs.mjs', BRIEFS], ['test-lock.mjs', TEST_LOCK], ['mutate.mjs', MUTATE]];
 
-const problems = [];
-let total = 0;
-for (const [file, mutations] of TARGETS) {
-  const script = resolve(SCRIPTS, file);
-  // 变异件放在原脚本旁边，脚本里按自身位置算出的仓根、相对 import 都不变；原脚本不动，中途被杀也不留脏。
-  const mutant = resolve(SCRIPTS, `.mutant-${file}`);
-  const source = readFileSync(script, 'utf8');
+const TIMEOUT = 60_000;
+
+function replaceOnce(source, from, to) {
+  if (!from || from === to || source.split(from).length !== 2) return null;
+  return source.replace(from, () => to);
+}
+
+function processFailure(result) {
+  if (result.error?.code === 'ETIMEDOUT') return { kind: 'timeout', detail: '进程超时' };
+  if (result.error) return { kind: 'process-error', detail: result.error.message };
+  if (result.signal) return { kind: 'signal', detail: `进程被 ${result.signal} 终止` };
+  return null;
+}
+
+function evaluateMutant(mutant, timeout = TIMEOUT) {
+  const syntax = spawnSync(process.execPath, ['--check', mutant], { encoding: 'utf8', timeout: TIMEOUT });
+  const failedSyntaxProcess = processFailure(syntax);
+  if (failedSyntaxProcess) return failedSyntaxProcess;
+  if (syntax.status !== 0) return { kind: 'syntax-error', detail: '未通过 node --check' };
+
+  const result = spawnSync(process.execPath, [mutant, '--self-test'], { encoding: 'utf8', timeout });
+  const failedTestProcess = processFailure(result);
+  if (failedTestProcess) return failedTestProcess;
+  if (result.status === 0) return { kind: 'survived', detail: '自测仍然全绿' };
+  if (result.status === 1 && /^AssertionError \[ERR_ASSERTION\]:/m.test(result.stderr)) return { kind: 'killed' };
+  const diagnostic = result.stderr.match(/^\w*Error(?: \[[^\]\n]+\])?:[^\n]*/m)?.[0];
+  return { kind: 'runtime-error', detail: diagnostic ?? `自测退出 ${result.status}，没有可识别的断言失败` };
+}
+
+function selfTest() {
+  assert.equal(replaceOnce('a', 'b', 'c'), null);
+  assert.equal(replaceOnce('aa', 'a', 'b'), null);
+  assert.equal(replaceOnce('a', 'a', 'a'), null);
+  assert.equal(replaceOnce('a', 'a', '$&'), '$&');
+  const tmp = mkdtempSync(resolve(SCRIPTS, '../../../.harness-变异检查测试-'));
   try {
-    for (const [name, from, to] of mutations) {
-      total++;
-      // 只替换一处并确认打上，免得变异没生效被当成「红了」或「没红」。
-      if (source.split(from).length !== 2) { problems.push(`${file}·${name}：变异点应恰好出现一次`); continue; }
-      writeFileSync(mutant, source.replace(from, to));
-      const result = spawnSync(process.execPath, [mutant, '--self-test'], { encoding: 'utf8', timeout: 60000 });
-      if (result.status === 0) problems.push(`${file}·${name}：变异后自测仍然全绿`);
-      else console.log(`  ✓ 能红：${file}·${name}`);
+    const path = resolve(tmp, 'fixture.mjs');
+    const fixtures = [
+      ['survived', ''],
+      ['syntax-error', 'const invalid = ;'],
+      ['killed', "import assert from 'node:assert/strict'; assert.equal(1, 2);"],
+      ['runtime-error', "throw new TypeError('未命中自测断言');"],
+      ['runtime-error', 'process.exit(1);'],
+      ['signal', "process.kill(process.pid, 'SIGTERM');"],
+      ['timeout', 'setInterval(() => {}, 60_000);', 200],
+    ];
+    for (const [kind, source, timeout] of fixtures) {
+      writeFileSync(path, source);
+      const outcome = evaluateMutant(path, timeout);
+      assert.equal(outcome.kind, kind, outcome.detail);
     }
-  } finally { rmSync(mutant, { force: true }); }
+    console.log('变异判据自测：注入与 7 个进程场景通过');
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
 }
-if (problems.length) {
-  console.error(problems.join('\n'));
-  process.exit(1);
+
+function checkMutations() {
+  const problems = [];
+  let killed = 0;
+  let total = 0;
+  for (const [file, mutations] of TARGETS) {
+    // 临时副本和源脚本同目录，以保留相对 import 与仓根计算。
+    const mutant = resolve(SCRIPTS, `.mutant-${process.pid}-${file}`);
+    const source = readFileSync(resolve(SCRIPTS, file), 'utf8');
+    try {
+      for (const [name, from, to] of mutations) {
+        total++;
+        const changed = replaceOnce(source, from, to);
+        const label = `${file}·${name}`;
+        if (changed === null) {
+          problems.push(`${label} [not-injected]：变异点应恰好出现一次且替换内容有变化`);
+          continue;
+        }
+        writeFileSync(mutant, changed);
+        const { kind, detail } = evaluateMutant(mutant);
+        if (kind === 'killed') {
+          killed++;
+          console.log(`  ✓ 能红：${label}`);
+        } else {
+          problems.push(`${label} [${kind}]：${detail}`);
+        }
+      }
+    } finally { rmSync(mutant, { force: true }); }
+  }
+  if (problems.length) {
+    console.error(problems.join('\n'));
+    process.exitCode = 1;
+  }
+  console.log(`变异检查：${killed}/${total} 条变异触发自测断言失败`);
 }
-console.log(`变异检查：${total} 条变异都让自测变红`);
+
+if (process.argv.includes('--self-test')) selfTest();
+else checkMutations();

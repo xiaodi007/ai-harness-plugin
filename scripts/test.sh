@@ -1,5 +1,9 @@
 #!/bin/sh
 set -eu
+case "$*" in
+  ''|--quick) ;;
+  *) printf '%s\n' '用法：sh scripts/test.sh [--quick]' >&2; exit 2 ;;
+esac
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 # 自测与 Claude 校验的临时写入全部限制在工作树。
@@ -15,9 +19,14 @@ node plugins/harness/scripts/receipt.mjs --self-test
 node plugins/harness/scripts/briefs.mjs --self-test
 node plugins/harness/scripts/test-lock.mjs --self-test
 node plugins/harness/scripts/mutate.mjs --self-test
-# 每条用例都要能红：逐条打变异，对应脚本的自测必须失败。
-node scripts/mutation-check.mjs
 python3 plugins/harness/scripts/context-watch.py --self-test
+node scripts/hook-contract-check.mjs
+node scripts/mutation-check.mjs --self-test
+if [ "${1:-}" = --quick ]; then
+  printf '%s\n' '快速测试：跳过定点变异全扫'
+else
+  node scripts/mutation-check.mjs
+fi
 if command -v claude >/dev/null 2>&1; then
   # 校验 CLI 的配置、缓存也隔离在工作树内。
   HOME="$TMPDIR/home"

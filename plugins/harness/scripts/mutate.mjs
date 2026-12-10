@@ -202,6 +202,7 @@ async function selfTest() {
       assert.deepEqual(cargo.survivors[0], { file: 'src/lib.rs', line: 12, what: 'replace add -> i32 with 0', status: 'Survived' });
       const report = { files: { 'src/a.ts': { mutants: [{ status: 'Killed' }, { status: 'Survived', mutatorName: 'EqualityOperator', replacement: '!==', location: { start: { line: 4 } } }, { status: 'Timeout' }, { status: 'CompileError' }] } } };
       const r = parseMutation('无关文本', report);
+      assert.ok(r, '存在 JSON 报告时应优先解析报告');
       assert.deepEqual(r.counts, { killed: 1, timeout: 1, survived: 1, noCoverage: 0, errors: 1 });
       assert.deepEqual(r.survivors, [{ file: 'src/a.ts', line: 4, what: 'EqualityOperator → !==', status: 'Survived' }]);
       assert.equal(parseMutation('build ok\n'), null);

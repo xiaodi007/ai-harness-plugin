@@ -485,6 +485,7 @@ function selfTest() {
       utimesSync(old, past, past);
       // 好卡是根因修复却没有红绿回执：默认 warn，只提示、不拦，同会话只提示一次。
       const out = stopDecision(input({ session_id: 'clean' }));
+      assert.ok(out, '默认 warn 应输出红绿交付提示');
       assert.equal(out.decision, undefined); assert.match(out.systemMessage, /不拦）：docs\/tasks\/2026-11-08-好卡\.md：红绿/);
       assert.doesNotMatch(out.systemMessage, /坏卡|在做|模板|README|旧卡/);
       assert.equal(stopDecision(input({ session_id: 'clean' })), null);

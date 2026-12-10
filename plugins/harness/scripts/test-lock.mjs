@@ -195,7 +195,7 @@ function selfTest() {
       writeFileSync(old, card('- 改测试：旧卡不算'));
       const past = new Date(now - (WAIVER_HOURS + 1) * 3600000);
       utimesSync(old, past, past);
-      assert.equal(lockDecision(edit('docs/scenarios/a.yaml'), now).hookSpecificOutput.permissionDecision, 'deny');
+      assert.equal(lockDecision(edit('docs/scenarios/a.yaml'), now)?.hookSpecificOutput?.permissionDecision, 'deny', '无有效放行理由仍应拒绝编辑');
       writeFileSync(resolve(cards, '2026-11-13-b.md'), card('- 改测试：规格 A-03 改了，期望跟着改，维护者 11-13 定'));
       const out = lockDecision(edit('docs/scenarios/a.yaml'), now);
       assert.equal(out.hookSpecificOutput, undefined);

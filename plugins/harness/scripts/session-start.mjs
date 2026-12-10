@@ -355,7 +355,7 @@ const sceneSection = (cwd, now) => sceneParts(cwd, now).text;
 
 const TOOLS = dirname(fileURLToPath(import.meta.url));
 // 本仓接入了（有 .harness.json 且没 optOut）才返回；顺带数待看的简报。
-function connected(cwd) {
+function connected(cwd, now) {
   try {
     const probe = git(cwd, ['rev-parse', '--show-toplevel']);
     const root = probe.status === 0 && probe.stdout.trim() ? probe.stdout.trim() : cwd;
@@ -363,16 +363,16 @@ function connected(cwd) {
     if (config.optOut) return null;
     let mutation = null;
     try { mutation = latestMutation(root); } catch { /* 读不了就不显示。 */ }
-    return { root, briefs: pendingBriefs(root), mutation };
+    return { root, briefs: pendingBriefs(root, now), mutation };
   } catch { return null; }
 }
 
 // 地基检查出错只降级成一句诊断，不影响回到现场。
-function foundationSafe(cwd) {
-  try { return foundationWarnings(cwd); } catch (error) { return [failure('地基', error)]; }
+function foundationSafe(cwd, now) {
+  try { return foundationWarnings(cwd, new Date(now)); } catch (error) { return [failure('地基', error)]; }
 }
 
-function compose(raw, { file = DEFAULT_LEDGER(), ledgerOnly = false } = {}) {
+function compose(raw, { file = DEFAULT_LEDGER(), ledgerOnly = false, now = Date.now() } = {}) {
   let cwd = process.cwd();
   let diagnostic = '';
   try {
@@ -383,9 +383,9 @@ function compose(raw, { file = DEFAULT_LEDGER(), ledgerOnly = false } = {}) {
       cwd = input.cwd;
     }
   } catch (error) { diagnostic = failure('输入', error) + '\n'; }
-  const found = ledgerOnly ? null : sceneParts(cwd, Date.now(), { file });
-  const warnings = ledgerOnly ? [] : foundationSafe(cwd);
-  const linked = ledgerOnly ? null : connected(cwd);
+  const found = ledgerOnly ? null : sceneParts(cwd, now, { file });
+  const warnings = ledgerOnly ? [] : foundationSafe(cwd, now);
+  const linked = ledgerOnly ? null : connected(cwd, now);
   const briefs = linked ? linked.briefs : 0;
   const notes = [...warnings.map((line) => `⚠ ${line}`), ...(briefs ? [`ℹ 上次看简报以来 ${briefs} 张卡完成：/harness:brief`] : [])];
   // 接入了的仓告诉模型工具在哪（插件升级后目录会变，不能写死进项目指令）。
@@ -393,8 +393,8 @@ function compose(raw, { file = DEFAULT_LEDGER(), ledgerOnly = false } = {}) {
   if (linked) notes.push(`harness 工具：${TOOLS}（receipt.mjs 跑测试出回执、invariants.mjs 查不变量与消费者、briefs.mjs 汇总简报、card-check.mjs 查卡、mutate.mjs 对改动文件跑变异信号）`);
   const foundation = notes.length ? clip2(`地基\n${notes.join('\n')}`, 900) + '\n\n' : '';
   // 各段分开限长，哪段再长也挤不掉别的段；地基告警放最前面。
-  const output = ledgerOnly ? diagnostic + clip2(ledgerSection(file), 1600)
-    : diagnostic + foundation + clip2(found.text, 1800) + '\n\n' + clip2(ledgerSection(file), 1600) + '\n\n' + clip2(gitSection(cwd), 1250);
+  const output = ledgerOnly ? diagnostic + clip2(ledgerSection(file, now), 1600)
+    : diagnostic + foundation + clip2(found.text, 1800) + '\n\n' + clip2(ledgerSection(file, now), 1600) + '\n\n' + clip2(gitSection(cwd), 1250);
   const summary = found?.summary ?? [];
   const head = [...(warnings.length ? [`⚠ ${warnings.join('；')}`] : []), ...(briefs ? [`ℹ 上次看简报以来 ${briefs} 张卡完成：/harness:brief`] : [])];
   return { text: output.slice(0, OUTPUT_LIMIT - 1) + '\n', summary: [...head, ...summary] };
@@ -411,7 +411,7 @@ function hookOutput(raw, options) {
 }
 
 function selfTest() {
-  // 临时文件仅在本工作树内；借现有工作树验证 status，不改本仓 Git 元数据；回到现场的小仓建在临时目录里。
+  // 临时文件和测试小仓仅在本工作树内，不改本仓 Git 元数据。
   const tmp = mkdtempSync(resolve(ROOT, '.harness-会话测试-'));
   const file = resolve(tmp, 'events.jsonl');
   process.env.AI_LEDGER_FILE = resolve(tmp, 'scene-ledger.jsonl');
@@ -461,14 +461,19 @@ function selfTest() {
       } finally { if (saved === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = saved; }
     });
     check('git 工作树含一条新建的未提交改动', () => {
-      writeFileSync(resolve(tmp, 'uncommitted.txt'), 'fixture\n');
-      const result = git(ROOT, ['status', '--short']);
+      const repo = resolve(tmp, 'status');
+      mkdirSync(repo);
+      const init = git(repo, ['init', '-q']);
+      assert.equal(init.status, 0, init.stderr);
+      const name = '未提交.txt';
+      writeFileSync(resolve(repo, name), 'fixture\n');
+      const result = git(repo, ['-c', 'core.quotePath=true', 'status', '--short']);
       assert.equal(result.status, 0);
-      // 负向对照：默认 status 会把中文目录名转义，证明夹具真能触发转义。
-      assert.ok(!result.stdout.includes(basename(tmp)) && /\\\d{3}/.test(result.stdout));
-      const out = gitSection(ROOT);
-      assert.match(out, /共 [1-9]\d* 条/); assert.doesNotMatch(out, /非 git 目录|读取失败/);
-      assert.ok(out.includes(basename(tmp)), '中文路径要原样输出'); assert.doesNotMatch(out, /\\\d{3}/); assert.ok(out.includes('未知修改视为他人工作，别清'));
+      // 负向对照：启用引号转义时，中文路径不能原样出现。
+      assert.ok(!result.stdout.includes(name) && /\\\d{3}/.test(result.stdout));
+      const out = gitSection(repo);
+      assert.match(out, /共 1 条/); assert.doesNotMatch(out, /非 git 目录|读取失败/);
+      assert.ok(out.includes(name), '中文路径要原样输出'); assert.doesNotMatch(out, /\\\d{3}/); assert.ok(out.includes('未知修改视为他人工作，别清'));
     });
     check('超过 15 条截断', () => {
       write(Array.from({ length: 17 }, (_, i) => start(`job-${i}`)));
@@ -488,6 +493,7 @@ function selfTest() {
     });
     // 回到现场：在临时目录里建独立的小仓，提交时间可控；不碰本仓 Git 元数据。
     const ymd = (at) => { const d = new Date(at); return `${d.getMonth() + 1}-${d.getDate()}`; };
+    const cardYear = (at) => new Date(at).getFullYear();
     const makeRepo = (name) => {
       const root = resolve(tmp, name);
       mkdirSync(resolve(root, 'docs/协作/任务'), { recursive: true });
@@ -511,10 +517,11 @@ function selfTest() {
     const big = makeRepo('repo');
     // 提交按时间先后：git log --since 遇到更早的提交就停止回溯。
     big.put('2026-01-04-丁.md', active('active', '- 仍需拍板：丁的问题'), now - 10 * DAY);
-    big.put('2026-01-01-甲.md', active('active', 'v1'), now - 5 * DAY);
-    big.put('2026-01-01-甲.md', active('active', decided + agenda + handoff), now - DAY);
-    big.put('2026-01-01-甲.md', active('active', decided + agenda + handoff + '\n补一句\n'), now - 3600000);
-    big.put('2026-01-02-乙.md', active('waiting', `- 结论。原话：「只做启动预热」（${ymd(now - DAY)}）\n\n\`\`\`\n- 仍需拍板：围栏里\n\`\`\`\n`), now - 3600000);
+    const decidedCard = `${cardYear(now - 2 * DAY)}-01-01-甲.md`;
+    big.put(decidedCard, active('active', 'v1'), now - 5 * DAY);
+    big.put(decidedCard, active('active', decided + agenda + handoff), now - DAY);
+    big.put(decidedCard, active('active', decided + agenda + handoff + '\n补一句\n'), now - 3600000);
+    big.put(`${cardYear(now - DAY)}-01-02-乙.md`, active('waiting', `- 结论。原话：「只做启动预热」（${ymd(now - DAY)}）\n\n\`\`\`\n- 仍需拍板：围栏里\n\`\`\`\n`), now - 3600000);
     big.put('2026-01-03-丙.md', active('done', '- 仍需拍板：丙的问题'), now - 3600000);
     big.put('README.md', active('active', ''), now - 3600000);
     big.put('_模板.md', active('active', ''), now - 3600000);
@@ -593,7 +600,7 @@ function selfTest() {
       assert.deepEqual(parseCard('## 交接\n\n- 等你：无（开着的问题见后续卡）\n').asks, []);
       assert.equal(parseCard('## 交接\n\n- 等你：无\n').askNone, true);
       const repo = makeRepo('fmt');
-      repo.put('2026-01-01-定.md', active('active', `维护者定（${ymd(now - DAY)}）：照推荐\n\n## 交接\n\n- 等你：甲\n- 等你：乙\n- 等你：丙\n`), now - 3600000);
+      repo.put(`${cardYear(now - DAY)}-01-01-定.md`, active('active', `维护者定（${ymd(now - DAY)}）：照推荐\n\n## 交接\n\n- 等你：甲\n- 等你：乙\n- 等你：丙\n`), now - 3600000);
       repo.put('2026-01-02-猜.md', active('active', '## 交接\n\n- 仍需拍板：旧问题\n'), now - 3600000);
       repo.put('2026-01-03-答完.md', active('active', '## 交接\n\n- 等你：无\n'), now - 3600000);
       const out = sceneSection(repo.root, now);
@@ -692,19 +699,50 @@ function selfTest() {
       mkdirSync(resolve(repo.root, 'docs/tasks'), { recursive: true });
       writeFileSync(resolve(repo.root, '.harness.json'), '{"cardDir": "docs/tasks"}');
       writeFileSync(resolve(repo.root, 'AGENTS.md'), 'a\n'); writeFileSync(resolve(repo.root, 'DECISIONS.md'), 'd\n');
-      const before = JSON.parse(hookOutput(JSON.stringify({ cwd: repo.root }), { file }));
+      const now = Date.parse('2026-12-15T12:00:00Z');
+      const read = () => JSON.parse(hookOutput(JSON.stringify({ cwd: repo.root }), { file, now }));
+      const before = read();
       assert.match(before.hookSpecificOutput.additionalContext, /harness 工具：\/.+scripts（receipt\.mjs/);
       assert.doesNotMatch(before.systemMessage, /ℹ/);
-      writeFileSync(resolve(repo.root, 'docs/tasks/2026-11-08-x.md'), '# x\n\n- 状态：done\n');
-      const after = JSON.parse(hookOutput(JSON.stringify({ cwd: repo.root }), { file }));
+      const card = resolve(repo.root, 'docs/tasks/2026-12-15-x.md');
+      writeFileSync(card, '# x\n\n- 状态：done\n');
+      const recent = new Date(now - 60_000);
+      utimesSync(card, recent, recent);
+      const after = read();
       assert.match(after.systemMessage, /^ℹ 上次看简报以来 1 张卡完成：\/harness:brief\n回到现场/);
       assert.doesNotMatch(after.hookSpecificOutput.additionalContext, /变异信号 M-/);
       mkdirSync(resolve(repo.root, '.harness/mutation'), { recursive: true });
       const record = { id: 'M-1113-0900-abc', endedAt: '2026-11-13T09:05:00.000Z', files: ['src/a.py'], exit: 0, counts: { killed: 3, timeout: 0, survived: 1, noCoverage: 0, errors: 0 }, score: 75 };
       writeFileSync(resolve(repo.root, '.harness/mutation/M-1113-0900-abc.json'), JSON.stringify(record));
-      const withMutation = JSON.parse(hookOutput(JSON.stringify({ cwd: repo.root }), { file }));
+      const withMutation = read();
       assert.match(withMutation.hookSpecificOutput.additionalContext, /\n变异信号 M-1113-0900-abc（11-13，1 个改动文件）：分数 75%，存活 1，杀死 3（只是信号，不拦）\n/);
       assert.doesNotMatch(withMutation.systemMessage, /变异/);
+    });
+    check('跨月、跨时区：归档告警在未读简报之前，归档按本地月份判断', () => {
+      const { root } = makeRepo('month-end');
+      mkdirSync(resolve(root, 'docs/tasks'), { recursive: true });
+      writeFileSync(resolve(root, '.harness.json'), '{}');
+      writeFileSync(resolve(root, 'AGENTS.md'), 'a\n');
+      writeFileSync(resolve(root, 'DECISIONS.md'), 'd\n');
+      const now = Date.parse('2026-12-31T23:30:00Z');
+      for (const [name, time] of [['2026-11-30-old.md', now - 10 * DAY], ['2026-12-31-new.md', now - 60_000]]) {
+        const path = resolve(root, 'docs/tasks', name);
+        writeFileSync(path, '# x\n\n- 状态：done\n');
+        utimesSync(path, new Date(time), new Date(time));
+      }
+      const savedTZ = process.env.TZ;
+      try {
+        for (const [tz, count] of [['UTC', 1], ['Asia/Shanghai', 2]]) {
+          process.env.TZ = tz;
+          const output = JSON.parse(hookOutput(JSON.stringify({ cwd: root }), { file, now }));
+          const [archive, brief] = output.systemMessage.split('\n');
+          assert.equal(archive, `⚠ 有 ${count} 张上月及更早的 done/dropped 卡可归档到 docs/tasks/archive/`, tz);
+          assert.equal(brief, 'ℹ 上次看简报以来 1 张卡完成：/harness:brief', tz);
+        }
+      } finally {
+        if (savedTZ === undefined) delete process.env.TZ;
+        else process.env.TZ = savedTZ;
+      }
     });
     console.log(`session-start：${count} 个场景通过（均含负向断言）`);
   } finally { rmSync(tmp, { recursive: true, force: true }); }

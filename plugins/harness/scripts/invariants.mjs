@@ -261,7 +261,9 @@ function selfTest() {
       assert.ok(!out.problems.some((line) => line.startsWith('INV-01')));
     });
     check('基线文件带 .gitignore：基线进库、其余本机产物不进', () => {
-      assert.match(readFileSync(resolve(repo, '.harness/.gitignore'), 'utf8'), /!invariants-baseline\.json/);
+      const ignore = resolve(repo, '.harness/.gitignore');
+      assert.ok(existsSync(ignore), '记基线时应创建 .harness/.gitignore');
+      assert.match(readFileSync(ignore, 'utf8'), /!invariants-baseline\.json/);
     });
     check('消费者：运行表里的查询命令', () => {
       assert.match(consumers(repo, 'INV-01'), /src\/stage\.py:1:def stage/);
