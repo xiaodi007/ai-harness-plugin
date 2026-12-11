@@ -104,6 +104,7 @@ const FOUNDATION = [
   ['不查 DECISIONS 体积', 'if (kb > budgets.decisionsKB)', 'if (false)'],
   ['地图过期也数文档', "filter((path) => path && isCodePath(path)).length", 'filter(Boolean).length'],
   ['地图过期不用 -z', "['diff', '-z', '--name-only'", "['diff', '--name-only'"],
+  ['子项目地图仍按全仓计数', "'--relative', sha, 'HEAD', '--', '.'", "sha, 'HEAD'"],
   ['不认 decisionsFile', 'config.decisionsFile || DEFAULTS.decisionsFile', 'DEFAULTS.decisionsFile'],
   ['done 也算进行中', "if (status === 'active' || status === 'waiting') active++;", 'if (status) active++;'],
   ['本月的也提示归档', 'dated[1] < month', 'dated[1] <= month'],

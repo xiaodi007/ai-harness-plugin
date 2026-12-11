@@ -20,7 +20,7 @@ const git = (cwd, args) => spawnSync('git', args, { cwd, encoding: 'utf8', env: 
 
 // 有代码 = git 跟踪的文件里有非 Markdown、非点文件的；纯文档仓（资料目录）不算项目。
 function hasCode(root) {
-  const result = git(root, ['ls-files', '-z']);
+  const result = git(root, ['ls-files', '-z', '--', '.']);
   if (result.status !== 0) return false;
   return result.stdout.split('\0').some((path) => path && isCodePath(path));
 }
@@ -105,14 +105,14 @@ export function systemWarnings(root) {
     const paths = rows.flatMap((row) => mapPaths(row['路径'] ?? ''));
     const missing = paths.filter((path) => !existsSync(resolve(root, path)));
     if (missing.length) out.push(`地图里的路径不存在：${missing.slice(0, 4).join('、')}${missing.length > 4 ? ' 等' : ''}`);
-    const listed = git(root, ['ls-files', '-z']);
+    const listed = git(root, ['ls-files', '-z', '--', '.']);
     const tops = new Set(listed.status === 0 ? listed.stdout.split('\0').filter((file) => file.includes('/')).map((file) => file.split('/')[0]) : []);
     const uncovered = [...tops].filter((dir) => !dir.startsWith('.') && !/^(docs?|tests?|__tests__|node_modules|dist|build)$/i.test(dir))
       .filter((dir) => !paths.some((path) => path === dir || path.startsWith(`${dir}/`) || dir.startsWith(`${path}/`))).sort();
     if (uncovered.length) out.push(`地图没登记的顶层目录：${uncovered.slice(0, 5).join('、')}${uncovered.length > 5 ? ' 等' : ''}`);
     const sha = text.match(/^最后核对\s*[:：]\s*([0-9a-f]{7,40})\b/m)?.[1];
     if (sha) {
-      const diff = git(root, ['diff', '-z', '--name-only', sha, 'HEAD']);
+      const diff = git(root, ['diff', '-z', '--name-only', '--relative', sha, 'HEAD', '--', '.']);
       if (diff.status !== 0) out.push(`地图「最后核对」的提交 ${sha} 找不到`);
       else {
         // 地图管代码结构：任务卡、文档的改动不算。
@@ -278,6 +278,44 @@ function selfTest() {
       assert.match(foundationWarnings(sys).join('\n'), /以来改了 30 个代码文件，可能过期/);
       system(['| 服务 | server | 业务 | — | — |', '| 前端 | web | 页面 | — | — |'], '最后核对：deadbeef');
       assert.match(foundationWarnings(sys).join('\n'), /deadbeef 找不到/);
+    });
+    check('子项目地图只统计配置根，并计入跨边界移入和移出', () => {
+      const mono = repo('map-monorepo');
+      const alphaPath = 'apps/甲 项目';
+      const betaPath = 'apps/beta';
+      const alpha = resolve(mono, alphaPath);
+      const save = (message) => assert.equal(git(mono, [
+        '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', 'commit', '-qm', message,
+      ]).status, 0);
+      track(mono, alphaPath + '/.harness.json', '{}');
+      track(mono, alphaPath + '/src/inner/main.js', '// alpha\n');
+      track(mono, alphaPath + '/src/inner/to-beta.js', '// moved out\n');
+      track(mono, betaPath + '/src/to-alpha.js', '// moved in\n');
+      save('initial projects');
+      const baseline = git(mono, ['rev-parse', 'HEAD']).stdout.trim();
+      const map = (path) => [
+        '## 系统地图', '', '最后核对：' + baseline, '',
+        '| 模块 | 路径 | 职责 | 决定者 | 外部依赖 |', '| --- | --- | --- | --- | --- |',
+        '| 源码 | ' + path + ' | 业务 | — | — |', '',
+      ].join('\n');
+      track(mono, alphaPath + '/' + SYSTEM_FILE, map('src/inner'));
+      track(mono, SYSTEM_FILE, map('apps'));
+      for (let i = 0; i < 35; i++) track(mono, betaPath + '/src/b' + i + '.js', '// beta\n');
+      save('sibling files and maps');
+      assert.deepEqual(systemWarnings(alpha), []);
+      assert.match(systemWarnings(mono).join('\n'), /以来改了 35 个代码文件，可能过期/);
+
+      track(mono, alphaPath + '/docs/仅文档.md', '# docs\n');
+      for (let i = 0; i < 29; i++) track(mono, alphaPath + '/src/inner/业务 ' + i + '.js', '// alpha\n');
+      save('29 local code files and docs');
+      assert.deepEqual(systemWarnings(alpha), []);
+
+      assert.equal(git(mono, ['mv', '--', alphaPath + '/src/inner/to-beta.js', betaPath + '/src/from-alpha.js']).status, 0);
+      save('move out of alpha');
+      assert.match(systemWarnings(alpha).join('\n'), /以来改了 30 个代码文件，可能过期/);
+      assert.equal(git(mono, ['mv', '--', betaPath + '/src/to-alpha.js', alphaPath + '/src/inner/from-beta.js']).status, 0);
+      save('move into alpha');
+      assert.match(systemWarnings(alpha).join('\n'), /以来改了 31 个代码文件，可能过期/);
     });
     check('不变量表有问题、没记基线都报', () => {
       const now = git(sys, ['rev-parse', 'HEAD']).stdout.trim();
