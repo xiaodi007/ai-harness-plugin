@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 变更简报汇总：把一段时间内 done 卡的「简报」五行汇成一页，维护者读这一页而不读 diff。
 // 「上次看过」记在 .harness/brief-seen（本机）；SessionStart 用 pendingBriefs 报「上次以来 N 张卡完成」。
-// 用法：node briefs.mjs [--since YYYY-MM-DD] [--mark]；--self-test。
+// 用法：node briefs.mjs [--since YYYY-MM-DD] [--full] [--mark]；--self-test。
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, readdirSync, statSync, existsSync, utimesSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -9,15 +9,17 @@ import { dirname, resolve, join, basename, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { sections, cardStatus, EVIDENCE_LINE, FIELD_LINE, RULE_ID, field, filled, findSection } from './card-check.mjs';
-import { readInvariants } from './invariants.mjs';
+import { readInvariants, sectionTable, SYSTEM_FILE } from './invariants.mjs';
 import { latestMutation, mutationLine } from './mutate.mjs';
-import { DEFAULT_CARD_DIR, resolveProject } from './project-scope.mjs';
+import { DEFAULT_CARD_DIR, inside, resolveProject } from './project-scope.mjs';
+import { RECEIPT_ID } from './receipt.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 export const BRIEF_FIELDS = ['行为变化', '决定者', '保住', '证据', '风险'];
 const SEEN_FILE = '.harness/brief-seen';
 const DEFAULT_DAYS = 7;
 const DAY = 24 * 3600 * 1000;
+const EVIDENCE_LIMIT = 180;
 
 function manualBrief(map) {
   const key = findSection(map, '简报');
@@ -48,7 +50,31 @@ function registeredAuthorities(root) {
   return authorities;
 }
 
-function derivedBrief(map, authorities) {
+function moduleDecisions(root, map, modules) {
+  const declared = field(map, '同类扫描', '改动路径') ?? '';
+  const paths = [...declared.matchAll(/`([^`]+)`/g)].map((match) => resolve(root, match[1]));
+  const decisions = new Set();
+  for (const path of paths.filter((path) => inside(root, path))) {
+    const candidates = modules.filter((module) => inside(module.path, path));
+    const depth = Math.max(...candidates.map((module) => module.path.length));
+    for (const module of candidates.filter((module) => module.path.length === depth)) decisions.add(module.authority);
+  }
+  return [...decisions].join(' · ');
+}
+
+function moduleMap(root) {
+  let text;
+  try { text = readFileSync(resolve(root, SYSTEM_FILE), 'utf8'); } catch { return []; }
+  return sectionTable(text, '系统地图').flatMap((row) => {
+    const authority = row['决定者'];
+    if (!filled(authority)) return [];
+    const paths = (row['路径'] ?? '').replace(/`/g, '').split(/[\s,，、]+/).filter(Boolean);
+    return paths.map((path) => resolve(root, path)).filter((path) => inside(root, path) && existsSync(path))
+      .map((path) => ({ path, authority }));
+  });
+}
+
+function derivedBrief(root, map, authorities, modules) {
   const change = field(map, '契约', '改什么');
   const preserved = field(map, '契约', '保住什么');
   const ids = new Set((field(map, '同类扫描', '触碰的规则') ?? '').match(RULE_ID) ?? []);
@@ -62,14 +88,36 @@ function derivedBrief(map, authorities) {
   risks.push(...debts);
   return {
     行为变化: filled(change) && !TECHNICAL_ONLY.test(change) ? change : '⚠ 待补行为变化',
-    决定者: decisions.join(' · ') || '⚠ 未登记决定者',
+    决定者: decisions.join(' · ') || moduleDecisions(root, map, modules)
+      || (/^是/.test(field(map, '', '新形态') ?? '') ? '⚠ 未登记决定者' : '模块默认（未指定）'),
     保住: filled(preserved) ? preserved : '⚠ 待补保住项',
     证据: evidence.map(evidenceText).join(' · ') || '⚠ 待补证据',
     风险: risks.join(' · ') || '⚠ 未登记剩余风险',
   };
 }
 
-// 卡目录顶层和 archive 下的 done 卡，按修改时间过滤。
+function compactEvidence(value) {
+  if ([...value].length <= EVIDENCE_LIMIT) return value;
+  const counts = new Map();
+  for (const [, level] of value.matchAll(/\[(已发现|已设计|已落地|已验证|未验证)\]/g)) {
+    counts.set(level, (counts.get(level) ?? 0) + 1);
+  }
+  const ids = [...new Set(value.match(RECEIPT_ID) ?? [])];
+  const parts = [...counts].map(([level, count]) => '[' + level + '] ' + count + ' 项');
+  if (ids.length) parts.push('回执 ' + ids.slice(0, 3).join('、') + (ids.length > 3 ? ' 等 ' + ids.length + ' 份' : ''));
+  const hint = ' · --full 查看完整证据';
+  return parts.length ? parts.join(' · ') + hint
+    : [...value].slice(0, EVIDENCE_LIMIT - [...hint].length - 1).join('') + '…' + hint;
+}
+
+function completionDay(map) {
+  const value = field(map, '', '完成于');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value ?? '')) return null;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value ? time : null;
+}
+
+// 显式完成日期锚定顺序。当天仍用 mtime 判断是否晚于已读水位。
 function doneCards(root, dir, since) {
   const out = [];
   const walk = (rel) => {
@@ -80,13 +128,17 @@ function doneCards(root, dir, since) {
       let stat;
       try { stat = statSync(resolve(root, path)); } catch { continue; }
       if (stat.isDirectory()) { if (rel === dir ? name === 'archive' : true) walk(path); continue; }
-      if (!name.endsWith('.md') || name === 'README.md' || name.startsWith('_') || stat.mtimeMs < since) continue;
+      if (!name.endsWith('.md') || name === 'README.md' || name.startsWith('_')) continue;
       const text = readFileSync(resolve(root, path), 'utf8');
-      if (cardStatus(text) === 'done') out.push({ path, at: stat.mtimeMs, text });
+      const map = sections(text);
+      const day = completionDay(map);
+      const sinceDay = Math.floor(since / DAY) * DAY;
+      if (day === null ? stat.mtimeMs < since : day < sinceDay || (day === sinceDay && since > sinceDay && stat.mtimeMs < since)) continue;
+      if (cardStatus(text) === 'done') out.push({ path, at: day ?? stat.mtimeMs, text, map });
     }
   };
   walk(dir);
-  return out.sort((a, b) => b.at - a.at);
+  return out.sort((a, b) => b.at - a.at || a.path.localeCompare(b.path));
 }
 
 function seenFile(root, projectRoot) {
@@ -112,7 +164,7 @@ export function pendingBriefs(cwd, now = Date.now(), project = resolveProject(cw
   return doneCards(root, cards.dir, seenAt(project.gitRoot ?? root, now, root)).length;
 }
 
-export function render(cwd, since, project = resolveProject(cwd)) {
+export function render(cwd, since, project = resolveProject(cwd), { full = false } = {}) {
   const { root, gitRoot } = project;
   const issue = project.issue ?? project.cards?.issue;
   if (issue) return `⚠ ${issue}`;
@@ -121,15 +173,16 @@ export function render(cwd, since, project = resolveProject(cwd)) {
   const lines = [`# 变更简报（${day(since)} 以来，${cards.length} 张卡完成）`, ''];
   if (!cards.length) lines.push('这段时间没有完成的卡。');
   const authorities = cards.length ? registeredAuthorities(root) : new Map();
+  const modules = cards.length ? moduleMap(root) : [];
   for (const card of cards) {
     const title = card.text.match(/^#\s+(.+)$/m)?.[1] ?? basename(card.path, '.md');
-    const map = sections(card.text);
+    const map = card.map;
     const manual = manualBrief(map);
-    const derived = derivedBrief(map, authorities);
+    const derived = derivedBrief(root, map, authorities, modules);
     lines.push(`## ${title}`, `（${card.path}，${day(card.at)}）`);
     for (const name of BRIEF_FIELDS) {
       const value = validOverride(manual?.[name]) ? manual[name] : derived[name];
-      lines.push(`- ${name}：${value}`);
+      lines.push(`- ${name}：${name === '证据' && !full ? compactEvidence(value) : value}`);
     }
     lines.push('');
   }
@@ -243,6 +296,40 @@ function selfTest() {
       assert.match(page, /- 决定者：INV-03 → child\/scope\.mjs#scope · INV-02 → child\/export\.mjs#child\n/);
       assert.doesNotMatch(page, /src\/export|INV-99/);
     });
+    check('折叠长证据、按明确路径定位决定者，并可展开原文', () => {
+      mkdirSync(resolve(repo, 'src/export'), { recursive: true });
+      put('docs/SYSTEM.md', [
+        '## 系统地图', '| 模块 | 路径 | 决定者 |', '| --- | --- | --- |',
+        '| 主模块 | src | 主模块维护者 |', '| 导出 | src/export | 导出维护者 |',
+      ].join('\n'), now);
+      const detail = '人工验收详细情况'.repeat(90);
+      const body = fromCard.replace('- 触碰的规则：INV-02、INV-03、INV-77、D-1', '- 改动路径：`src/export/report.js`')
+        .replace('人工：检查权限', detail);
+      put('docs/tasks/长证据.md', body, now + 10);
+      const page = render(repo, now + 1);
+      assert.match(page, /决定者：导出维护者/);
+      assert.doesNotMatch(page, /主模块维护者/);
+      const short = page.match(/^- 证据：(.+)$/m)?.[1] ?? '';
+      assert.ok([...short].length <= EVIDENCE_LIMIT);
+      assert.match(short, /\[未验证\] 1 项.*R-1108-1530-a3f.*--full/);
+      assert.ok(render(repo, now + 1, resolveProject(repo), { full: true }).includes(detail));
+      put('docs/tasks/长证据.md', body.replace('- 状态：done', '- 状态：done\n- 新形态：是')
+        .replace('src/export/report.js', '../outside.js'), now + 10);
+      assert.match(render(repo, now + 1), /⚠ 未登记决定者/);
+      rmSync(resolve(dir, '长证据.md'));
+    });
+    check('显式完成日期优先于 checkout 修改时间', () => {
+      const newer = 'docs/tasks/完成较晚.md';
+      const older = 'docs/tasks/完成较早.md';
+      put(newer, card('完成较晚', 'done', full).replace('- 状态：done', '- 状态：done\n- 完成于：2030-12-02'), now);
+      put(older, card('完成较早', 'done', full).replace('- 状态：done', '- 状态：done\n- 完成于：2030-12-01'), now + 4 * DAY);
+      const page = render(repo, Date.parse('2030-12-01'));
+      assert.ok(page.indexOf('## 完成较晚') < page.indexOf('## 完成较早'));
+      assert.match(page, /完成较晚\.md，2030-12-02/);
+      assert.doesNotMatch(render(repo, Date.parse('2030-12-02')), /## 完成较早/);
+      rmSync(resolve(repo, newer));
+      rmSync(resolve(repo, older));
+    });
     check('标记看过后清零，之后新完成的才算', () => {
       markSeen(repo, now);
       assert.equal(pendingBriefs(repo, now), 0);
@@ -264,6 +351,6 @@ else if (self) {
   const now = Date.now();
   const i = process.argv.indexOf('--since');
   const since = i > 0 ? Date.parse(process.argv[i + 1]) : NaN;
-  console.log(render(cwd, Number.isNaN(since) ? seenAt(storageRoot, now, root) : since, project));
+  console.log(render(cwd, Number.isNaN(since) ? seenAt(storageRoot, now, root) : since, project, { full: process.argv.includes('--full') }));
   if (process.argv.includes('--mark') && !project.issue && !project.cards?.issue) markSeen(storageRoot, now, root);
 }

@@ -1,6 +1,6 @@
 ---
 description: 汇总上次以来完成的任务卡简报，一页看懂发生了什么
-argument-hint: [--since YYYY-MM-DD]
+argument-hint: [--since YYYY-MM-DD] [--full]
 ---
 
 1. 运行 `node "${CLAUDE_PLUGIN_ROOT}/scripts/briefs.mjs" $ARGUMENTS`，把输出原样给维护者。
