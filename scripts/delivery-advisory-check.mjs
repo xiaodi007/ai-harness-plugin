@@ -186,6 +186,55 @@ try {
   config({ ...pathConfig, pathReceipts: { ...pathConfig.pathReceipts, mode: 'block' } });
   assert.doesNotMatch(manual(['--base', pathBase]), /路径回执：/);
   console.log('交付提示契约：单条路径规则、命令和目录、结构化证据及时效通过');
+
+  const splitNotice = /暂存区与磁盘内容不一致：[^。]+/;
+  config(pathConfig);
+  finish();
+  write(workbench, '// only in the candidate commit\n');
+  git('add', '--', 'apps/alpha/src/high-risk/workbench.js');
+  assert.doesNotMatch(manual(), splitNotice);
+  write(workbench, '// changed after the test\n');
+  assert.match(git('status', '--porcelain', '--', 'apps/alpha/src/high-risk/workbench.js'), /^MM /);
+  const split = stop();
+  assert.match(split, /暂存区与磁盘内容不一致：.*src\/high-risk\/workbench\.js/);
+  assert.doesNotMatch(split, /路径回执：/, '暂存区独有代码不能进入磁盘回执的命中范围');
+  assert.match(manual(), /暂存区与磁盘内容不一致：.*只提示，不算红/);
+  assert.match(manual(['--base', pathBase]), splitNotice);
+  write(workbench, '// disk version used by the test\n');
+  cite(receipt());
+  const withGreen = manual();
+  assert.match(withGreen, splitNotice, '磁盘的绿回执不能消除暂存区分裂提示');
+  assert.doesNotMatch(withGreen, /路径回执：/);
+  finish();
+
+  const added = resolve(project, 'src/新文件.js');
+  write(added, '// staged addition\n');
+  git('add', '--', 'apps/alpha/src/新文件.js');
+  write(added, '// different on disk\n');
+  const removedOnDisk = resolve(project, 'src/changed.js');
+  write(removedOnDisk, '// staged modification\n');
+  git('add', '--', 'apps/alpha/src/changed.js');
+  rmSync(removedOnDisk);
+  git('rm', '--cached', '--', 'apps/alpha/src/staged.js');
+  git('rm', '--', 'apps/alpha/src/omitted.js');
+  write(resolve(project, 'src/read-only.js'), '// only unstaged\n');
+  const sibling = resolve(repo, 'apps/beta/outside.js');
+  write(sibling, '// staged in sibling\n');
+  git('add', '--', 'apps/beta/outside.js');
+  write(sibling, '// different in sibling\n');
+  for (const text of [stop(), manual()]) {
+    const notice = text.match(splitNotice)?.[0] ?? '';
+    assert.match(notice, /src\/新文件\.js/);
+    assert.match(notice, /src\/changed\.js/);
+    assert.match(notice, /src\/staged\.js/);
+    assert.doesNotMatch(notice, /omitted|read-only|outside/);
+  }
+  config({ checks: { receipts: 'off', redGreen: 'off', consumerDiff: 'warn' } });
+  assert.match(manual(), splitNotice);
+  config({ ...pathConfig, pathReceipts: { ...pathConfig.pathReceipts, mode: 'off' } });
+  assert.doesNotMatch(stop(), splitNotice);
+  assert.doesNotMatch(manual(), splitNotice);
+  console.log('交付提示契约：暂存分裂仅在交付 warn 档独立提示，范围与磁盘回执隔离');
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

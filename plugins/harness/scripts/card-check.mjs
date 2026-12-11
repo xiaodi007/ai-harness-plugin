@@ -18,7 +18,7 @@ export { sections, cardStatus, EVIDENCE_LINE, FIELD_LINE, RULE_ID, field, filled
 import { updateBaseline, SYSTEM_FILE } from './invariants.mjs';
 import { inside, resolveProject } from './project-scope.mjs';
 import { consumerDiffWarnings } from './consumer-diff.mjs';
-import { deliveryChanges } from './delivery-scope.mjs';
+import { deliveryChanges, stagedWorktreeWarning } from './delivery-scope.mjs';
 import { pathReceiptWarnings } from './path-receipts.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -244,10 +244,17 @@ export function checkCardInRepo(text, root, config = {}, warnings = null, sample
   if (!root) return problems;
   const map = sections(text);
   const rows = readInvariants(root);
+  const consumerWarn = config.checks?.consumerDiff === 'warn';
+  const pathWarn = config.pathReceipts?.mode === 'warn';
+  const warnOnDone = warnings && (consumerWarn || pathWarn) && cardStatus(text) === 'done';
   if (warnings) {
     const warning = newShapeWarning(root, map, rows, samples, localStop);
     if (warning) warnings.push(warning);
-    if (config.checks?.consumerDiff === 'warn') warnings.push(...consumerDiffWarnings(root, map, rows, samples, base));
+    if (consumerWarn) warnings.push(...consumerDiffWarnings(root, map, rows, samples, base));
+    if (warnOnDone) {
+      const staged = stagedWorktreeWarning(root, samples);
+      if (staged) warnings.push(staged);
+    }
   }
   if (rows.length) {
     // 只认和表里 ID 同前缀的编号（如 INV-），别的编号（需求号、决策号）是自然语言，不当不变量查。
@@ -257,7 +264,7 @@ export function checkCardInRepo(text, root, config = {}, warnings = null, sample
   }
   const mode = config.checks?.receipts ?? 'cite';
   const redGreenMode = config.checks?.redGreen ?? 'warn';
-  const pathMode = warnings && config.pathReceipts?.mode === 'warn' && cardStatus(text) === 'done';
+  const pathMode = pathWarn && warnOnDone;
   if (mode === 'off' && redGreenMode === 'off' && !pathMode) return problems;
   const lines = evidenceLines(map);
   const verified = lines.map((line) => line.match(EVIDENCE_LINE)).filter((m) => m && m[1] === '已验证' && filled(m[2])).map((m) => m[2].trim());
