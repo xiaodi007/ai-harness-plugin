@@ -69,7 +69,7 @@ function stagedWarning(root) {
   const git = scopedGit(root);
   const options = ['--relative', '--no-renames', '--no-ext-diff', '--no-textconv', '-z'];
   const failed = '暂存区差异：无法核对 Git 暂存区与磁盘内容';
-  const staged = git(['diff', '--cached', '--name-status', ...options, '--', '.']);
+  const staged = git(['diff', '--cached', '--raw', ...options, '--', '.']);
   if (staged.status !== 0) {
     const location = git(['rev-parse', '--show-toplevel']);
     return location.error?.code === 'ENOENT' || /not a git repository/.test(location.stderr ?? '') ? null : failed;
@@ -81,13 +81,15 @@ function stagedWarning(root) {
   const unstaged = new Set(split(disk.stdout));
   const mismatched = [];
   for (let i = 0; i < changes.length; i += 2) {
-    const [status, path] = changes.slice(i, i + 2);
+    const [metadata, path] = changes.slice(i, i + 2);
+    const [oldMode, , , , status] = metadata.slice(1).split(' ');
     if (status === 'U') continue;
     if (unstaged.has(path)) mismatched.push(path);
     else if (status === 'D') {
-      // 暂存删除后仍在磁盘上的文件已不属于索引，普通 git diff 看不到它。
+      // 普通目录只是子路径容器，原 gitlink 仍需核对磁盘上的子模块目录。
       try {
-        if (lstatSync(resolve(root, path), { throwIfNoEntry: false })) mismatched.push(path);
+        const entry = lstatSync(resolve(root, path), { throwIfNoEntry: false });
+        if (entry && (!entry.isDirectory() || oldMode === '160000')) mismatched.push(path);
       } catch (error) {
         if (error.code !== 'ENOTDIR') return failed;
       }

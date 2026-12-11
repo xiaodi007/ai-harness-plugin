@@ -19,12 +19,13 @@ const run = (cwd, command, args, input) => {
   assert.ifError(result.error);
   return result;
 };
-const git = (...args) => {
-  const result = run(repo, 'git', args);
+const gitIn = (cwd, ...args) => {
+  const result = run(cwd, 'git', args);
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.trim();
 };
-const commit = (message) => git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+const git = (...args) => gitIn(repo, ...args);
+const commit = (message, cwd = repo) => gitIn(cwd, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
   '-c', 'commit.gpgsign=false', 'commit', '-qm', message);
 const write = (path, body) => {
   mkdirSync(dirname(path), { recursive: true });
@@ -235,6 +236,42 @@ try {
   assert.doesNotMatch(stop(), splitNotice);
   assert.doesNotMatch(manual(), splitNotice);
   console.log('交付提示契约：暂存分裂仅在交付 warn 档独立提示，范围与磁盘回执隔离');
+
+  config(pathConfig);
+  const cases = 'apps/alpha/staged-deletions';
+  const converted = cases + '/converted';
+  const file = cases + '/retained-file';
+  const link = cases + '/retained-link';
+  const submodule = cases + '/retained-submodule';
+  write(resolve(repo, converted), 'before converting to a directory\n');
+  write(resolve(repo, file), 'remains on disk after git rm --cached\n');
+  mkdirSync(resolve(repo, cases, 'link-target'));
+  symlinkSync('link-target', resolve(repo, link));
+
+  const moduleRepo = resolve(tmp, 'module-source');
+  write(resolve(moduleRepo, 'input.txt'), 'submodule file\n');
+  gitIn(moduleRepo, 'init', '-q');
+  gitIn(moduleRepo, 'add', '--', 'input.txt');
+  commit('submodule source', moduleRepo);
+  git('-c', 'protocol.file.allow=always', 'submodule', 'add', '--', moduleRepo, submodule);
+  assert.match(git('ls-files', '--stage', '--', submodule), /^160000 /);
+  git('add', '--', converted, file, link);
+  commit('stage deletion baseline');
+
+  rmSync(resolve(repo, converted));
+  write(resolve(repo, converted, 'impl.js'), 'export const value = 1;\n');
+  git('add', '-A', '--', converted);
+  assert.equal(git('diff', '--name-only', '--', converted), '');
+  git('rm', '--cached', '--', file, link, submodule);
+
+  for (const text of [stop(), manual()]) {
+    const notice = text.match(splitNotice)?.[0] ?? '';
+    assert.doesNotMatch(notice, /staged-deletions\/converted/);
+    assert.match(notice, /staged-deletions\/retained-file/);
+    assert.match(notice, /staged-deletions\/retained-link/);
+    assert.match(notice, /staged-deletions\/retained-submodule/);
+  }
+  console.log('交付提示契约：同名目录容器不误报，暂存删除后残留的普通文件、目录符号链接和子模块仍提示');
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
