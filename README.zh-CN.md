@@ -28,7 +28,7 @@
 |---|---|
 | `/harness:init [--card-dir 目录]` | 接入一个仓库：补齐缺的地基文件（`AGENTS.md`、`CLAUDE.md`、`PROJECT.md`、`DECISIONS.md`、`docs/SYSTEM.md`、任务卡模板、`.harness.json`），**已有文件一律不覆盖**；然后起草项目指令，新仓则走立项对话 |
 | `/harness:relay <任务卡>` | 核对收口条件，重写卡的交接节，生成不超过 15 行的下一会话开场 prompt |
-| `/harness:brief [--since 日期]` | 把上次看过以来完成的卡的五行简报汇成一页 |
+| `/harness:brief [--since 日期] [--full]` | 把上次看过以来完成的卡的五行简报汇成一页 |
 | `/harness:map` | 起草或更新 `docs/SYSTEM.md` 里一页纸的**系统地图**（模块、路径、职责、决定者、外部依赖） |
 | `/harness:invariants [规则]` | 起草**不变量**：每条业务规则只有一处权威实现，再配一段指纹正则，用来扫出别处的重复实现 |
 | `/harness:tour <流程> [--guess]` | 沿着系统地图带维护者走一遍某条业务链路，可以先让维护者猜 |
@@ -109,7 +109,7 @@ claude --plugin-dir ./plugins/harness
 |---|---|
 | `checks.cardOnDone` | `block`（Stop 时拦一次）· `warn` · `off` |
 | `checks.foundation` | `warn` · `off` |
-| `checks.receipts` | `cite`（引用了的回执才核对）· `require`（每条 `[已验证]` 都要带回执或写「人工：…」）· `off` |
+| `checks.receipts` | `cite`（引用了的回执才核对）· `require`（每条 `[已验证]` 都要带命令回执或维护者签收）· `off` |
 | `checks.redGreen` | `warn` · `require` · `off` |
 | `receiptScope.exclude` | 相对配置根的精确产物文件路径列表。回执时效仅提示。 |
 | `checks.testLock` | `block` · `warn` · `off` |

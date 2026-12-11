@@ -71,18 +71,21 @@ const SESSION = [
   ['ledger-only 也查地基', 'const warnings = ledgerOnly ? [] : foundationSafe(cwd, now, project);', 'const warnings = foundationSafe(cwd, now, project ?? resolveProject(cwd));'],
 ];
 
-const CARD = [
+const CARD_MARKDOWN = [
   ['占位当作已填', "const filled = (value) => Boolean(value) && !PLACEHOLDER.test(value.trim());", 'const filled = (value) => Boolean(value);'],
+  ['围栏里的也算', "if (fenced) continue;", ''],
+  ['注释里的也算', 'const body = stripCardComments(text);', 'const body = text;'],
+];
+
+const CARD = [
   ['不查保住什么', "['验收剧本', '改什么', '保住什么']", "['验收剧本', '改什么']"],
   ['不适用不要理由', "if (/^不适用/.test(value) && ", 'if (false && '],
   ['同类扫描不限字数', 'if ([...value].length < MIN_SCAN)', 'if (false)'],
   ['判定两个都写也算', 'if (root === sample)', 'if (!root && !sample)'],
   ['不报告缺少证据等级', "if (!levels.length) problems.push('证据（没有带等级的条目）');", 'if (!levels.length) {}'],
   ['只有已落地也算', "else if (!levels.includes('已验证') && !levels.includes('未验证'))", 'else if (false)'],
-  ['不查类别债节', "if (findSection(map, '类别债') === undefined)", 'if (false)'],
+  ['不查类别债节', "if (isNewShape(map) && findSection(map, '类别债') === undefined && !filled(field(map, '交接', '类别债')))", 'if (false)'],
   ['不查别重做', "if (!filled(field(map, '交接', '别重做')))", 'if (false)'],
-  ['围栏里的也算', "if (fenced) continue;", ''],
-  ['注释里的也算', 'const body = stripCardComments(text);', 'const body = text;'],
   ['豁免不看理由', 'if (match && filled(match[1])) return match[1].trim();', 'if (match) return match[1].trim();'],
   ['豁免的卡也拦', 'if (exemption(text)) continue;', ''],
   ['未接入也拦', 'const project = resolveProject(cwd);', "const scope = resolveProject(cwd);\n  const project = scope.status === 'unconfigured' ? { root: cwd, status: 'configured', config: {}, cards: { dir: 'docs/tasks', status: 'ready' } } : scope;"],
@@ -283,7 +286,7 @@ FOUNDATION.push(
 SESSION.push(['不显示变异信号', 'if (linked?.mutation) notes.push(', 'if (false) notes.push(']);
 BRIEFS.push(['简报不带变异信号', "if (mutation) lines.push('---'", "if (false) lines.push('---'"]);
 
-const TARGETS = [['session-start.mjs', SESSION], ['card-check.mjs', CARD], ['foundation.mjs', FOUNDATION], ['init.mjs', INIT],
+const TARGETS = [['session-start.mjs', SESSION], ['card-check.mjs', CARD], ['card-markdown.mjs', CARD_MARKDOWN], ['foundation.mjs', FOUNDATION], ['init.mjs', INIT],
   ['invariants.mjs', INVARIANTS], ['receipt.mjs', RECEIPT], ['briefs.mjs', BRIEFS], ['test-lock.mjs', TEST_LOCK], ['mutate.mjs', MUTATE]];
 
 const TIMEOUT = 60_000;

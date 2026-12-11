@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 任务卡交付校验：卡改成 done 时，必填项（契约、同类扫描、判定、证据等级、类别债节、别重做）不能空着。
+// 任务卡交付校验：卡改成 done 时，必填项（契约、同类扫描、判定、证据等级、别重做）不能空着。
 // 卡头「新形态：是」时另必填「被打破的老假设 × 消费点」节且要有填好的表格行（新状态/新来源/新类型/新角色入口的卡用）。
 // 「影响面与同类扫描」支持两种写法：旧卡单字段「同类扫描」继续通过（不回溯报警）；新卡可拆成「同类出口」「依赖方回扫」两条分别校验。
 // 有仓库上下文时（checkCardInRepo）另查：引用的不变量 ID 存在且没有新增第二处实现、[已验证] 引用的回执核对得上。
@@ -10,70 +10,30 @@ import { dirname, resolve, basename, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { readInvariants, checkInvariants } from './invariants.mjs';
+import { readInvariants, checkInvariants, SKIP_PATH } from './invariants.mjs';
 import { verifyReceipt, writeReceipt, readReceipt, RECEIPT_ID, MANUAL_CLAIM, MANUAL_REFERENCE } from './receipt.mjs';
 import { bindingWarning, sampleWorktree } from './receipt-fingerprint.mjs';
-import { CARD_FENCE, CARD_HEADING, CARD_STATUS, stripCardComments } from './card-markdown.mjs';
+import { sections, cardStatus, EVIDENCE_LINE, RULE_ID, field, filled, findSection } from './card-markdown.mjs';
+export { sections, cardStatus, EVIDENCE_LINE, FIELD_LINE, RULE_ID, field, filled, findSection } from './card-markdown.mjs';
 import { updateBaseline, SYSTEM_FILE } from './invariants.mjs';
-import { resolveProject } from './project-scope.mjs';
+import { inside, resolveProject } from './project-scope.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-const LEVELS = ['已发现', '已设计', '已落地', '已验证', '未验证'];
-const EVIDENCE_LINE = new RegExp(`^\\s*[-*]\\s*\\[(${LEVELS.join('|')})\\]\\s*(.+)$`);
-const FIELD_LINE = /^\s*[-*]\s*(?:\*\*)?([^：:*]+?)(?:\*\*)?\s*[:：]\s*(.*)$/;
 const EXEMPT_LINE = /^\s*(?:[-*]\s*)?校验豁免\s*[:：]\s*(\S.*)$/;
 const RED_GREEN_NA = /^\s*(?:[-*]\s*)?红绿不适用\s*[:：]\s*(\S.*)$/;
-// 模板占位：<…> 整段或只有省略号。
-const PLACEHOLDER = /^<[^>]*>$|^(?:…|\.\.\.)$/;
 const MIN_SCAN = 8;
 const STOP_WINDOW_HOURS = 6;
 const TABLE_ROW = /^\s*\|(.+)\|\s*$/;
 const TABLE_SEP = /^\s*\|[\s:|-]+\|\s*$/;
 const NEW_SHAPE = /^是/;
+const LOCAL_CHANGES = Symbol('local changes');
+const isNewShape = (map) => NEW_SHAPE.test((field(map, '', '新形态') ?? '').trim());
 
-// 去掉代码围栏和 HTML 注释后按「## 标题」分节；节外的行归到 ''。
-export function sections(text) {
-  const out = new Map([['', []]]);
-  let current = '';
-  let fenced = false;
-  const body = stripCardComments(text);
-  for (const line of body.split('\n')) {
-    if (CARD_FENCE.test(line)) { fenced = !fenced; continue; }
-    if (fenced) continue;
-    const heading = line.match(CARD_HEADING);
-    if (heading) { current = heading[1]; if (!out.has(current)) out.set(current, []); continue; }
-    out.get(current).push(line);
-  }
-  return out;
-}
-
-const filled = (value) => Boolean(value) && !PLACEHOLDER.test(value.trim());
-const findSection = (map, word) => [...map.keys()].find((key) => key.includes(word));
-
-// 表格第一行当表头跳过；其余数据行里只要有一个格子不是空/占位就算填好。
 function hasFilledTableRow(lines) {
   const rows = lines.map((line) => line.match(TABLE_ROW)).filter((m) => m && !TABLE_SEP.test(m[0]));
   if (rows.length < 2) return false;
   return rows.slice(1).some((m) => m[1].split('|').some((cell) => filled(cell.trim())));
 }
-function field(map, sectionWord, name) {
-  const key = findSection(map, sectionWord);
-  if (key === undefined) return undefined;
-  for (const line of map.get(key)) {
-    const match = line.match(FIELD_LINE);
-    if (match && match[1].trim() === name) return match[2].trim();
-  }
-  return undefined;
-}
-
-export function cardStatus(text) {
-  for (const line of sections(text).get('')) {
-    const match = line.match(CARD_STATUS);
-    if (match) return match[1];
-  }
-  return null;
-}
-
 export function exemption(text) {
   for (const lines of sections(text).values()) {
     for (const line of lines) {
@@ -105,7 +65,7 @@ export function checkCard(text) {
     problems.push(...scanField('同类出口', field(map, '同类扫描', '同类出口')));
     problems.push(...scanField('依赖方回扫', field(map, '同类扫描', '依赖方回扫')));
   }
-  if (NEW_SHAPE.test((field(map, '', '新形态') ?? '').trim())) {
+  if (isNewShape(map)) {
     const key = findSection(map, '被打破的老假设');
     if (key === undefined) problems.push('被打破的老假设 × 消费点（缺这一节：新形态为「是」时必填）');
     else if (!hasFilledTableRow(map.get(key))) problems.push('被打破的老假设 × 消费点（表格里没有填好的行）');
@@ -118,13 +78,12 @@ export function checkCard(text) {
   const levels = key === undefined ? [] : map.get(key).map((line) => line.match(EVIDENCE_LINE)).filter((m) => m && filled(m[2])).map((m) => m[1]);
   if (!levels.length) problems.push('证据（没有带等级的条目）');
   else if (!levels.includes('已验证') && !levels.includes('未验证')) problems.push('证据（没说验证到哪：要有 [已验证] 或 [未验证]）');
-  if (findSection(map, '类别债') === undefined) problems.push('类别债（缺这一节）');
+  if (isNewShape(map) && findSection(map, '类别债') === undefined && !filled(field(map, '交接', '类别债'))) {
+    problems.push('类别债（新形态须记录；没有写「无」）');
+  }
   if (!filled(field(map, '交接', '别重做'))) problems.push('交接·别重做');
   return problems;
 }
-
-const RULE_ID = /\b[A-Z][A-Z0-9]*-\d+\b/g;
-export { EVIDENCE_LINE, FIELD_LINE, RULE_ID, field, filled, findSection };
 
 const commandKey = (receipt) => JSON.stringify([receipt.cmd, receipt.scope?.cwdPath ?? (relative(receipt.root, receipt.cwd) || '.')]);
 
@@ -244,11 +203,38 @@ function committedManualClaims(cardPath, project) {
     .filter((match) => match?.[1] === '已验证' && MANUAL_CLAIM.test(match[2])).map((match) => match[2].trim());
 }
 
-export function checkCardInRepo(text, root, config = {}, warnings = null, samples = new Map(), cardPath = null) {
+function newShapeWarning(root, map, rows, samples, localStop) {
+  if (isNewShape(map)) return null;
+  const declared = field(map, '同类扫描', '改动路径') ?? '';
+  let paths = [...declared.matchAll(/`([^`]+)`/g)].map((match) => relative(root, resolve(root, match[1])));
+  if (!paths.length && localStop) {
+    if (!samples.has(LOCAL_CHANGES)) {
+      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+      const git = (args) => spawnSync('git', args, { cwd: root, env: { ...env, GIT_OPTIONAL_LOCKS: '0' }, encoding: 'utf8', timeout: 2500 });
+      const sources = [git(['diff', '--relative', '--name-only', '--no-renames', '-z', 'HEAD', '--', '.']),
+        git(['ls-files', '--others', '--exclude-standard', '-z', '--', '.'])];
+      samples.set(LOCAL_CHANGES, sources.flatMap(({ status, stdout }) => status === 0 ? stdout.split('\0').filter(Boolean) : []));
+    }
+    paths = samples.get(LOCAL_CHANGES);
+  }
+  paths = paths.filter((path) => path && inside(root, resolve(root, path)));
+  const authorities = new Set(rows.map((row) => row['权威实现']?.split('#')[0].trim()).filter(Boolean)
+    .map((path) => relative(root, resolve(root, path))));
+  const touched = [...new Set(paths.filter((path) => authorities.has(path)))];
+  if (touched.length) return '工作区或卡片涉及权威实现 ' + touched.slice(0, 3).join('、') + '，请确认是否应标「新形态：是」';
+  const modules = new Set(paths.filter((path) => path.includes('/') && !SKIP_PATH.test(path)).map((path) => path.split('/')[0]));
+  return modules.size >= 2 ? '工作区或卡片涉及多个代码目录 ' + [...modules].slice(0, 3).join('、') + '，请确认是否应标「新形态：是」' : null;
+}
+
+export function checkCardInRepo(text, root, config = {}, warnings = null, samples = new Map(), cardPath = null, localStop = false) {
   const problems = checkCard(text);
   if (!root) return problems;
   const map = sections(text);
   const rows = readInvariants(root);
+  if (warnings) {
+    const warning = newShapeWarning(root, map, rows, samples, localStop);
+    if (warning) warnings.push(warning);
+  }
   if (rows.length) {
     // 只认和表里 ID 同前缀的编号（如 INV-），别的编号（需求号、决策号）是自然语言，不当不变量查。
     const prefixes = new Set(rows.map((row) => row.ID.replace(/-\d+$/, '')));
@@ -394,7 +380,7 @@ export function stopDecision(input, now = Date.now()) {
     const text = readFileSync(path, 'utf8');
     if (exemption(text)) continue;
     const warnings = [];
-    const problems = checkCardInRepo(text, root, config, warnings, samples, path);
+    const problems = checkCardInRepo(text, root, config, warnings, samples, path, true);
     const card = relative(root, path);
     if (problems.length) failing.push({ path, card, problems });
     notes.push({ path, card, warnings });
@@ -452,7 +438,7 @@ function selfTest() {
       const template = readFileSync(resolve(ROOT, 'plugins/harness/templates/docs/tasks/_模板.md'), 'utf8');
       const problems = checkCard(template);
       for (const item of ['契约·验收剧本', '契约·改什么', '契约·保住什么', '同类出口', '依赖方回扫', '判定', '证据', '交接·别重做']) assert.ok(problems.some((p) => p.startsWith(item)), `${item} 未报：${problems}`);
-      assert.ok(!problems.some((p) => p.startsWith('类别债')), '模板有类别债节');
+      assert.ok(!problems.some((p) => p.startsWith('类别债')), '普通模板不要求类别债');
       assert.ok(!problems.some((p) => p.startsWith('被打破的老假设')), '模板「新形态」是占位，不该触发被打破的老假设必填');
     });
     check('契约三项各自判空与占位', () => {
@@ -502,9 +488,20 @@ function selfTest() {
       assert.deepEqual(checkCard(swap(evidence, '<!--\n- [已验证] 写在多行注释里\n-->')), ['证据（没有带等级的条目）']);
       assert.deepEqual(checkCard(swap(evidence, '```\n- [已验证] 写在围栏里\n```')), ['证据（没有带等级的条目）']);
     });
-    check('缺类别债节、缺别重做都红', () => {
-      assert.deepEqual(checkCard(swap('## 类别债\n无\n', '')), ['类别债（缺这一节）']);
+    check('普通卡可省类别债，新形态仍须记录，交接别重做必填', () => {
+      const light = swap('## 类别债\n无\n', '');
+      assert.deepEqual(checkCard(light), []);
+      const shape = light.replace('- 状态：done', '- 状态：done\n- 新形态：是')
+        + '\n## 被打破的老假设 × 消费点\n| 假设 | 消费点 | 处置 |\n| --- | --- | --- |\n| 必有编号 | 导出 | 允许空值 |';
+      assert.deepEqual(checkCard(shape), ['类别债（新形态须记录；没有写「无」）']);
+      assert.deepEqual(checkCard(shape.replace('## 交接', '## 交接\n- 类别债：无')), []);
       assert.deepEqual(checkCard(swap('- 别重做：不用前端拼 CSV，已试过会乱码', '- 别重做：')), ['交接·别重做']);
+    });
+    check('普通卡声明跨目录变更时建议确认新形态但不拦', () => {
+      const changed = good.replace('- 判定：根因修复', '- 改动路径：`src/export.js`、`web/report.js`\n- 判定：根因修复');
+      const warnings = [];
+      assert.deepEqual(checkCardInRepo(changed, tmp, { checks: { redGreen: 'off' } }, warnings), []);
+      assert.match(warnings.join(), /多个代码目录.*新形态/);
     });
     check('状态与豁免读取', () => {
       assert.equal(cardStatus(good), 'done');
@@ -521,7 +518,7 @@ function selfTest() {
       assert.deepEqual(checkCard(commentsOnly), []);
       assert.deepEqual(checkCard(swap('- 风险：无', '- 风险：<>')), []);
       assert.deepEqual(checkCard(without.replace(/^## 证据\n[\s\S]*?(?=^## 类别债)/m, '')), ['证据（没有带等级的条目）']);
-      assert.deepEqual(checkCard(without.replace('## 类别债', '## 其他')), ['类别债（缺这一节）']);
+      assert.deepEqual(checkCard(without.replace('## 类别债', '## 其他')), []);
       assert.deepEqual(checkCard(without.replace(/^- 别重做：.*\n/m, '')), ['交接·别重做']);
     });
     // 仓库上下文：不变量表、基线和旧版回执放在独立 Git 根。

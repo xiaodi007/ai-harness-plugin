@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { dirname, resolve, join, basename, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { sections, cardStatus, EVIDENCE_LINE, FIELD_LINE, RULE_ID, field, filled, findSection } from './card-check.mjs';
+import { sections, cardStatus, EVIDENCE_LINE, FIELD_LINE, RULE_ID, field, filled, findSection } from './card-markdown.mjs';
 import { readInvariants, sectionTable, SYSTEM_FILE } from './invariants.mjs';
 import { latestMutation, mutationLine } from './mutate.mjs';
 import { DEFAULT_CARD_DIR, inside, resolveProject } from './project-scope.mjs';
@@ -84,6 +84,8 @@ function derivedBrief(root, map, authorities, modules) {
   const evidenceText = ([, level, body]) => `[${level}] ${body.trim()}`;
   const debts = (map.get(findSection(map, '类别债')) ?? []).map((line) => line.trim().replace(/^[-*]\s+/, ''))
     .filter((line) => filled(line) && !/^(?:无|暂无)(?:类别债)?[。.]?$/.test(line));
+  const handoffDebt = field(map, '交接', '类别债');
+  if (filled(handoffDebt) && !/^(?:无|暂无)[。.]?$/.test(handoffDebt)) debts.push(handoffDebt);
   const risks = evidence.filter((match) => match[1] === '未验证').map(evidenceText);
   risks.push(...debts);
   return {

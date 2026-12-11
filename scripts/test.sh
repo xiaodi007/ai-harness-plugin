@@ -11,6 +11,7 @@ TMPDIR=$(mktemp -d "$ROOT/.harness-test.XXXXXX")
 export TMPDIR
 trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM
 node plugins/harness/scripts/session-start.mjs --self-test
+node plugins/harness/scripts/card-markdown.mjs --self-test
 node plugins/harness/scripts/card-check.mjs --self-test
 node plugins/harness/scripts/foundation.mjs --self-test
 node plugins/harness/scripts/init.mjs --self-test
