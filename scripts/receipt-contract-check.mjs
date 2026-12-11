@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -469,7 +469,47 @@ try {
   assert.equal(aliasedCard.status, 0, aliasedCard.stdout || aliasedCard.stderr);
   console.log('  ✓ 人工签收兼容固定基线内的原样旧说明，新声明提交后和显式 --base 复核仍失败');
 
-  console.log('回执契约：12 组通过');
+  const signedText = readFileSync(card(dirtyRepo), 'utf8');
+  const archive = resolve(dirtyRepo, 'work/cards/archive');
+  const flat = resolve(archive, 'evidence.md');
+  const month = resolve(archive, '2026-12/evidence.md');
+  const archivedCheck = (path, expected = 0) => {
+    const result = cli(repo, 'card-check.mjs', [path]);
+    assert.equal(result.status, expected, result.stdout || result.stderr);
+    if (expected) assert.match(result.stdout, /人工签收与本卡或说明不一致/);
+  };
+  mkdirSync(dirname(month), { recursive: true });
+  copyFileSync(card(dirtyRepo), flat);
+  archivedCheck(card(dirtyRepo));
+  archivedCheck(flat, 1);
+  rmSync(flat);
+  renameSync(card(dirtyRepo), flat);
+  archivedCheck(flat);
+  writeFileSync(month, signedText);
+  archivedCheck(flat, 1);
+  archivedCheck(month, 1);
+  rmSync(month);
+  const renamed = resolve(archive, 'renamed.md');
+  renameSync(flat, renamed);
+  archivedCheck(renamed, 1);
+  renameSync(renamed, card(dirtyRepo));
+  const misplaced = resolve(dirtyRepo, 'work/elsewhere/evidence.md');
+  mkdirSync(dirname(misplaced), { recursive: true });
+  renameSync(card(dirtyRepo), misplaced);
+  archivedCheck(misplaced, 1);
+  renameSync(misplaced, card(dirtyRepo));
+  git(dirtyRepo, 'add', '--', 'work/cards/evidence.md');
+  git(dirtyRepo, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false',
+    'commit', '-qm', 'signed card');
+  git(dirtyRepo, 'mv', '--', 'work/cards/evidence.md', 'work/cards/archive/2026-12/evidence.md');
+  git(dirtyRepo, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false',
+    'commit', '-qm', 'archive signed card');
+  archivedCheck(month);
+  writeFileSync(month, signedText.replace(manualClaim, manualClaim + '并核对真机'));
+  archivedCheck(month, 1);
+  console.log('  ✓ 人工签收随原名归档继续有效，异名、同名副本及篡改声明拒绝');
+
+  console.log('回执契约：13 组通过');
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // 可信执行回执：由本脚本自己起子进程、拿真实退出码、解析通过/失败/跳过数，写进 .harness/receipts/ 并打印一行可贴进任务卡的摘要。
 // 退出码透传（--expect-fail 时反转）。verifyReceipt 供 card-check 核对引用。
-import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, existsSync, lstatSync, realpathSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, existsSync, lstatSync, realpathSync, readdirSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
@@ -255,6 +255,33 @@ async function attest(card, claim) {
     claim, signedAt: time.toISOString(),
   }, time);
   console.log('- [已验证] ' + claim + ' · 签收 ' + receipt.id);
+}
+
+const ARCHIVE_MONTH = /^\d{4}-(?:0[1-9]|1[0-2])$/;
+
+export function matchesManualCard(signedPath, cardPath, project) {
+  if (!cardPath || !project) return false;
+  const { root, cards } = project;
+  if (signedPath === relative(root, cardPath)) return true;
+  if (cards?.status !== 'ready') return false;
+  const cardDir = resolve(root, cards.dir);
+  const parts = relative(cardDir, cardPath).split(sep);
+  const name = parts.at(-1);
+  if (parts[0] !== 'archive' || !(parts.length === 2 || (parts.length === 3 && ARCHIVE_MONTH.test(parts[1])))) return false;
+  const original = resolve(cardDir, name);
+  if (signedPath !== relative(root, original)) return false;
+  const archive = resolve(cardDir, 'archive');
+  try {
+    if (lstatSync(original, { throwIfNoEntry: false })) return false;
+    const months = readdirSync(archive, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && ARCHIVE_MONTH.test(entry.name))
+      .map((entry) => resolve(archive, entry.name));
+    // 同名副本不能继承签收。只检查产品支持的平铺及按月归档位置。
+    return [archive, ...months].every((dir) => {
+      const candidate = resolve(dir, name);
+      return candidate === cardPath || !lstatSync(candidate, { throwIfNoEntry: false });
+    });
+  } catch { return false; }
 }
 
 function checkReceiptDirectory(root, { allowMissing = false } = {}) {

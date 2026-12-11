@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { readInvariants, checkInvariants, SKIP_PATH } from './invariants.mjs';
-import { verifyReceipt, writeReceipt, readReceipt, RECEIPT_ID, MANUAL_CLAIM, MANUAL_REFERENCE } from './receipt.mjs';
+import { verifyReceipt, writeReceipt, readReceipt, matchesManualCard, RECEIPT_ID, MANUAL_CLAIM, MANUAL_REFERENCE } from './receipt.mjs';
 import { bindingWarning, sampleWorktree } from './receipt-fingerprint.mjs';
 import { sections, cardStatus, EVIDENCE_LINE, RULE_ID, field, filled, findSection } from './card-markdown.mjs';
 export { sections, cardStatus, EVIDENCE_LINE, FIELD_LINE, RULE_ID, field, filled, findSection } from './card-markdown.mjs';
@@ -279,7 +279,7 @@ export function checkCardInRepo(text, root, config = {}, warnings = null, sample
         const { receipt, issue } = records.get(id);
         const claim = line.slice(0, signature.index);
         if (!receipt) problems.push('回执·' + id + '：' + issue);
-        else if (receipt.kind !== 'manual' || receipt.claim !== claim || !cardPath || receipt.card !== relative(root, cardPath)) {
+        else if (receipt.kind !== 'manual' || receipt.claim !== claim || !matchesManualCard(receipt.card, cardPath, project)) {
           problems.push('回执·' + id + '：人工签收与本卡或说明不一致');
         }
         continue;
