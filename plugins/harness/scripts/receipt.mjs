@@ -225,7 +225,7 @@ export async function run(argv, {
   const ended = new Date();
   const binding = bindWorktree(before, sampleWorktree(project, before));
   const head = gitRoot && git(gitRoot, ['rev-parse', 'HEAD']);
-  const dirty = gitRoot && git(gitRoot, ['status', '--porcelain', '--untracked-files=no']);
+  const dirty = gitRoot && git(gitRoot, ['status', '--porcelain=v1', '--untracked-files=normal']);
   const exit = error ? 127 : (exitCode ?? 128);
   const receipt = {
     cmd: argv, cwd: project.cwd, root,

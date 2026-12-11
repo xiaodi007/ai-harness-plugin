@@ -326,7 +326,43 @@ try {
   assert.doesNotMatch(manual(alpha), /changed-while-red/);
   console.log('  ✓ 参与配对的 [已发现] 红回执也提示运行期变化');
 
-  console.log('回执契约：9 组通过');
+  const dirtyRepo = resolve(tmp, 'dirty-repo');
+  mkdirSync(dirname(card(dirtyRepo)), { recursive: true });
+  git(dirtyRepo, 'init', '-q');
+  git(dirtyRepo, 'config', 'status.showUntrackedFiles', 'no');
+  config(dirtyRepo, 'require');
+  writeFileSync(resolve(dirtyRepo, '.gitignore'), '.harness/\nignored.txt\n');
+  const testFile = resolve(dirtyRepo, 'input.test.mjs');
+  const testSource = [
+    "import assert from 'node:assert/strict';",
+    "import { existsSync } from 'node:fs';",
+    "import { test } from 'node:test';",
+    "test('input exists', () => assert.equal(existsSync('input-fixture.mjs'), true));",
+  ].join('\n');
+  writeFileSync(testFile, testSource);
+  git(dirtyRepo, 'add', '.');
+  git(dirtyRepo, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false',
+    'commit', '-qm', 'input check');
+  writeFileSync(resolve(dirtyRepo, 'ignored.txt'), 'ignored data');
+  const inputCheck = [process.execPath, '--test', 'input.test.mjs'];
+  const cleanRed = run(dirtyRepo, dirtyRepo, inputCheck, ['--expect-fail']);
+  assert.equal(cleanRed.outcome, 'check-failed');
+  assert.equal(cleanRed.dirty, false);
+  writeFileSync(resolve(dirtyRepo, 'input-fixture.mjs'), '// working tree only\n');
+  const dirtyGreen = run(dirtyRepo, dirtyRepo, inputCheck);
+  assert.equal(dirtyGreen.head, cleanRed.head);
+  assert.equal(dirtyGreen.binding.status, 'stable');
+  assert.equal(dirtyGreen.dirty, true, '未忽略的未跟踪输入应标为 dirty');
+  cite(dirtyRepo, cleanRed.id, dirtyGreen.id);
+  assert.doesNotMatch(manual(dirtyRepo), /同一提交且都没有未提交改动/);
+  assert.equal(stop(dirtyRepo), null);
+  rmSync(card(dirtyRepo));
+  rmSync(resolve(dirtyRepo, 'input-fixture.mjs'));
+  writeFileSync(testFile, testSource + '\n// tracked edit\n');
+  assert.equal(run(dirtyRepo, dirtyRepo, inputCheck, ['--expect-fail']).dirty, true);
+  console.log('  ✓ Git 状态包括未忽略的未跟踪输入，并保留干净、忽略及 tracked 状态');
+
+  console.log('回执契约：10 组通过');
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
