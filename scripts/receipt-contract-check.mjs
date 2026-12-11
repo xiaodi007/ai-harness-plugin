@@ -428,6 +428,16 @@ try {
   manual(dirtyRepo);
   cite(dirtyRepo, manualClaim + '并核对真机');
   assert.match(manual(dirtyRepo, 1), /新增人工说明需由维护者签收/);
+  const signedId = 'R-0101-0000-ed1';
+  put(receiptPath(dirtyRepo, signedId), {
+    id: signedId, kind: 'manual', root: dirtyRepo, gitRoot: dirtyRepo, card: 'work/cards/evidence.md',
+    claim: manualClaim, signedAt: '2026-12-11T00:00:00Z',
+  });
+  cite(dirtyRepo, manualClaim + ' · 签收 ' + signedId);
+  const alias = resolve(tmp, 'receipt-alias');
+  symlinkSync(dirtyRepo, alias);
+  const aliasedCard = cli(repo, 'card-check.mjs', [card(alias)]);
+  assert.equal(aliasedCard.status, 0, aliasedCard.stdout || aliasedCard.stderr);
   console.log('  ✓ 人工说明须签收，非交互终端拒绝，HEAD 中原样旧说明仍可读');
 
   console.log('回执契约：12 组通过');

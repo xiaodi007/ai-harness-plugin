@@ -4,7 +4,7 @@
 // 「影响面与同类扫描」支持两种写法：旧卡单字段「同类扫描」继续通过（不回溯报警）；新卡可拆成「同类出口」「依赖方回扫」两条分别校验。
 // 有仓库上下文时（checkCardInRepo）另查：引用的不变量 ID 存在且没有新增第二处实现、[已验证] 引用的回执核对得上。
 // 用法：node card-check.mjs <卡…>（CLI，红了退出 1）；--stop（Stop 钩子，读 stdin JSON）；--self-test。
-import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, readdirSync, statSync, existsSync, utimesSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, readdirSync, statSync, existsSync, realpathSync, utimesSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, resolve, basename, relative } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -732,11 +732,12 @@ if (self && process.argv.includes('--self-test')) {
   for (const file of files) {
     const text = readFileSync(file, 'utf8');
     const why = exemption(text);
-    const project = resolveProject(dirname(resolve(file)));
+    const physicalFile = realpathSync(file);
+    const project = resolveProject(dirname(physicalFile));
     const warnings = [];
     if (project.status === 'invalid') warnings.push(project.issue);
     const problems = why ? [] : project.status === 'configured'
-      ? checkCardInRepo(text, project.root, project.config, warnings, samples, resolve(file)) : checkCard(text);
+      ? checkCardInRepo(text, project.root, project.config, warnings, samples, physicalFile) : checkCard(text);
     if (problems.length) red = true;
     console.log(problems.length ? `✗ ${file}：缺 ${problems.join('、')}` : `✓ ${file}${why ? `（豁免：${why}）` : ''}`);
     for (const line of warnings) console.log(`  ⚠ ${line}（只提示，不算红）`);
