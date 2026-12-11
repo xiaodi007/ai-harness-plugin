@@ -157,6 +157,8 @@ const RECEIPT = [
   ['不查 HEAD 祖先', "git(gitRoot, ['merge-base', '--is-ancestor', receipt.head, 'HEAD']).status !== 0", 'false'],
   ['启动失败记 0', 'const exit = error ? 127 : (exitCode ?? 128);', 'const exit = error ? 0 : (exitCode ?? 128);'],
   ['校准摘要不分', "receipt.expectFail && result === 'check-failed' ? ' · 校准通过", "receipt.expectFail ? ' · 校准通过"],
+  ['丢弃超出日志尾部的收集故障', 'if (collection) receipt.collectionFault = collection;', ''],
+  ['已确认收集故障仍可当作红证据', 'else if (collection) problems.push(', 'else if (collection) [].push('],
   ['跳过运行后采样', 'const binding = bindWorktree(before, sampleWorktree(project, before));', 'const binding = bindWorktree(before, before);'],
 ];
 

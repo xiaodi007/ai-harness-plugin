@@ -129,9 +129,50 @@ function executionFault(receipt) {
   return null;
 }
 
+function nodeCollectionFault(text) {
+  const lines = text.split('\n');
+  let commentsStart = 0;
+  for (const [index, line] of lines.entries()) {
+    if (!line.startsWith('#')) {
+      commentsStart = index + 1;
+      continue;
+    }
+    // Node 的顶层异常以进程版本结尾，随后才是 TAP 的文件级失败。
+    const title = line.match(/^# Subtest: (.+)$/)?.[1];
+    if (!title || !/^# Node\.js v\d+\.\d+\.\d+/.test(lines[index - 1] ?? '')) continue;
+    const failed = lines[index + 1]?.match(/^not ok \d+ - (.+)$/)?.[1];
+    if (failed !== title || lines[index + 2] !== '  ---') continue;
+    let end = index + 3;
+    while (lines[end]?.startsWith('  ') && lines[end] !== '  ...') end++;
+    if (lines[end] !== '  ...' || !lines.slice(index + 3, end).includes("  code: 'ERR_TEST_FAILURE'")) continue;
+    const diagnostics = lines.slice(commentsStart, index);
+    if (diagnostics.some((entry) => entry.startsWith('# Error [ERR_MODULE_NOT_FOUND]:'))) return 'Node ERR_MODULE_NOT_FOUND';
+    if (diagnostics.some((entry) => /^# +code: 'MODULE_NOT_FOUND',?$/.test(entry))) return 'Node MODULE_NOT_FOUND';
+    if (diagnostics.some((entry) => entry.startsWith('# SyntaxError:'))) return 'Node SyntaxError';
+  }
+  return null;
+}
+
+function detectCollectionFault(output, parser) {
+  if (!output) return null;
+  const text = strip(output).replace(/\r\n/g, '\n');
+  if (parser === 'node-test') return nodeCollectionFault(text);
+  if (parser !== 'pytest' && parser != null) return null;
+  // pytest -q 的末行没有等号，仍可用明确的收集标记与错误统计交叉验证。
+  const collecting = /^_+ ERROR collecting .+ _+$|^!+ Interrupted: \d+ errors? during collection !+$/m;
+  const errors = /^(?:=+ )?(?=[^\n]*\b[1-9]\d* errors?\b)\d+[^\n]* in [\d.]+s(?: .*)?$/m;
+  return collecting.test(text) && errors.test(text) ? 'pytest 测试收集失败' : null;
+}
+
+function collectionFault(receipt) {
+  if (receipt.exit === 0 || receipt.resultSummary !== undefined) return null;
+  return receipt.collectionFault ?? detectCollectionFault(receipt.tail, receipt.counts?.parser);
+}
+
 function outcome(receipt) {
   if (executionFault(receipt)) return 'execution-fault';
   if (receipt.exit === 0) return 'passed';
+  if (collectionFault(receipt)) return 'collection-fault';
   if (receipt.resultSummary?.status !== undefined && receipt.resultSummary.status !== 'valid') return 'unresolved';
   return nonnegativeInteger(receipt.counts?.failed) && receipt.counts.failed > 0 ? 'check-failed' : 'unresolved';
 }
@@ -150,8 +191,9 @@ export function summaryLine(receipt) {
   const calib = receipt.expectFail && result === 'check-failed' ? ' · 校准通过：确认检查失败'
     : receipt.expectFail && receipt.exit === 0 ? ' · ✗ 校准失败：预期失败却退出 0' : '';
   const unresolved = result === 'unresolved' ? ' · 非零退出，缺少可核对的失败证据' : '';
+  const collection = result === 'collection-fault' ? ' · 加载或收集故障：' + collectionFault(receipt) : '';
   const binding = receipt.binding ? ` · ${bindingSummary(receipt.binding)}（采样 ${receipt.binding.fingerprintMs}ms）` : '';
-  return `回执 ${receipt.id}: exit ${receipt.exit} · ${counts} · ${head} · ${Math.round(receipt.durationMs / 1000)}s${flag}${calib}${unresolved}${binding}`;
+  return `回执 ${receipt.id}: exit ${receipt.exit} · ${counts} · ${head} · ${Math.round(receipt.durationMs / 1000)}s${flag}${calib}${unresolved}${collection}${binding}`;
 }
 
 // .harness/ 下的子目录；第一次建时写 .gitignore（只放过基线文件），回执、变异记录、测试锁日志都不进库。
@@ -247,6 +289,10 @@ export async function run(argv, {
   const { counts, ...summaryStatus } = summary && !fault ? summary.result(exit) : {};
   if (summary) receipt.resultSummary = fault ? { status: 'ignored' } : summaryStatus;
   receipt.counts = fault ? null : summary ? (counts ?? null) : parseCounts(body);
+  if (!fault && !summary && exit !== 0) {
+    const collection = detectCollectionFault(body, receipt.counts?.parser);
+    if (collection) receipt.collectionFault = collection;
+  }
   receipt.outcome = outcome(receipt);
   receipt.anomalies = fault ? [fault] : anomalies(exit, receipt.counts, body);
   if (summaryStatus.issue) receipt.anomalies.push(summaryStatus.issue);
@@ -269,6 +315,7 @@ function receiptShape(receipt, id) {
     && [receipt.root, receipt.cwd].every((path) => typeof path === 'string' && isAbsolute(path))
     && (receipt.expectFail === undefined || typeof receipt.expectFail === 'boolean')
     && (receipt.head == null || typeof receipt.head === 'string')
+    && (receipt.collectionFault === undefined || (typeof receipt.collectionFault === 'string' && Boolean(receipt.collectionFault.trim())))
     && (receipt.anomalies === undefined || Array.isArray(receipt.anomalies) && receipt.anomalies.every((item) => typeof item === 'string'))
     && (receipt.counts == null || countFields.every((key) => nonnegativeInteger(receipt.counts[key])))
     && (scope === undefined || (scope?.version === 1 && typeof scope.cwdPath === 'string'
@@ -327,9 +374,11 @@ export function verifyReceipt(root, id, { red = false, record = readReceipt(root
   if (!receipt) return [`${id}：${issue}`];
   const problems = [];
   const fault = executionFault(receipt);
+  const collection = red && !fault ? collectionFault(receipt) : null;
   if (red) {
     if (!receipt.expectFail) problems.push(`${id}：不是 --expect-fail 回执，不能当改动前跑红的证据`);
     else if (receipt.exit === 0) problems.push(`${id}：预期失败却退出 0，没红`);
+    else if (collection) problems.push(`${id}：加载或收集故障：${collection}`);
     else if (!fault && outcome(receipt) !== 'check-failed') problems.push(`${id}：退出 ${receipt.exit}，缺少可核对的失败证据${receipt.counts ? '（没有失败的用例）' : ''}`);
   } else if (receipt.expectFail) problems.push(`${id}：这是校准回执（--expect-fail），不能当通过的证据`);
   else if (receipt.exit !== 0) problems.push(`${id}：退出码 ${receipt.exit}，不是通过`);
@@ -466,6 +515,34 @@ async function selfTest() {
       assert.equal(signaled.outcome, 'execution-fault');
       assert.equal(signaled.resultSummary.status, 'ignored');
       assert.match(verifyReceipt(signaled.root, signaled.id, { red: true }).join(), /SIGTERM/);
+    });
+    await check('pytest 区分收集错误、测试失败和 setup 错误', async () => {
+      const collection = '___ ERROR collecting test_sample.py ___\n'
+        + 'E   ModuleNotFoundError: No module named sample\n'
+        + '!!! Interrupted: 1 error during collection !!!\n'
+        + '=== 1 error in 0.05s ===\n';
+      const quietCollection = collection.replace('=== 1 error in 0.05s ===', '1 error in 0.05s');
+      const continuedCollection = collection.replace(/^!!!.*\n/m, '') + 'x'.repeat(TAIL);
+      const assertion = '___ test_assertion ___\nE   AssertionError: assert 1 == 2\n=== 1 failed in 0.05s ===\n';
+      const setup = '___ ERROR at setup of test_sample ___\n=== 1 error in 0.05s ===\n';
+      const collect = (message, options = {}) => run([
+        process.execPath, '-e', 'process.stdout.write(' + JSON.stringify(message) + '); process.exitCode = 1;',
+      ], { cwd: repo, quiet: true, expectFail: true, ...options });
+      for (const output of [collection, quietCollection, continuedCollection]) {
+        const receipt = await collect(output);
+        assert.equal(receipt.outcome, 'collection-fault');
+        assert.match(summaryLine(receipt), /加载或收集故障.*pytest/);
+        assert.match(verifyReceipt(receipt.root, receipt.id, { red: true }).join(), /加载或收集故障.*pytest/);
+      }
+      for (const output of [assertion, setup]) {
+        const receipt = await collect(output);
+        assert.equal(receipt.outcome, 'check-failed');
+        assert.deepEqual(verifyReceipt(receipt.root, receipt.id, { red: true }), []);
+      }
+      const summary = await collect(collection + 'HARNESS_RESULT {"version":1,"exit":1,"passed":0,"failed":1,"skipped":0}\n',
+        { resultSummary: true });
+      assert.equal(summary.outcome, 'check-failed');
+      assert.deepEqual(verifyReceipt(summary.root, summary.id, { red: true }), []);
     });
     await check('HEAD 不是当前祖先就报', () => {
       const root = pass.root;

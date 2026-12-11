@@ -362,7 +362,59 @@ try {
   assert.equal(run(dirtyRepo, dirtyRepo, inputCheck, ['--expect-fail']).dirty, true);
   console.log('  ✓ Git 状态包括未忽略的未跟踪输入，并保留干净、忽略及 tracked 状态');
 
-  console.log('回执契约：10 组通过');
+  const loadTest = resolve(deep, 'load.test.mjs');
+  const loadCheck = [process.execPath, '--test', 'load.test.mjs'];
+  const fixture = resolve(deep, 'local-fixture.mjs');
+  writeFileSync(loadTest, [
+    "import './local-fixture.mjs';",
+    "import { test } from 'node:test';",
+    "test('loaded', () => {});",
+  ].join('\n'));
+  const loadRed = runAlpha(loadCheck, ['--expect-fail']);
+  assert.equal(loadRed.exit, 1);
+  assert.equal(loadRed.counts.failed, 1);
+  assert.equal(loadRed.outcome, 'collection-fault', '套件加载错误不能当成断言红');
+  assert.match(loadRed.collectionFault, /ERR_MODULE_NOT_FOUND/);
+  writeFileSync(fixture, '// local fixture\n');
+  const loadGreen = runAlpha(loadCheck);
+  cite(alpha, loadRed.id, loadGreen.id);
+  config(alpha, 'warn');
+  assert.match(manual(alpha), /⚠.*加载或收集故障.*ERR_MODULE_NOT_FOUND/);
+  const loadWarn = stop(deep);
+  assert.equal(loadWarn?.decision, undefined);
+  assert.match(loadWarn?.systemMessage ?? '', /加载或收集故障/);
+  config(alpha, 'require');
+  assert.match(manual(alpha, 1), /加载或收集故障.*ERR_MODULE_NOT_FOUND/);
+  assert.match(stop(deep)?.reason ?? '', /加载或收集故障/);
+  config(alpha, 'off');
+  assert.doesNotMatch(manual(alpha), /加载或收集故障/);
+  assert.doesNotMatch(stop(deep)?.systemMessage ?? '', /加载或收集故障/);
+
+  config(alpha, 'require');
+  put(receiptPath(alpha, loadRed.id), { ...loadRed, outcome: 'check-failed', collectionFault: undefined });
+  assert.match(manual(alpha, 1), /加载或收集故障.*ERR_MODULE_NOT_FOUND/);
+  put(receiptPath(alpha, loadRed.id), { ...loadRed, outcome: 'check-failed', collectionFault: undefined, tail: '# fail 1' });
+  assert.doesNotMatch(manual(alpha), /加载或收集故障/);
+
+  writeFileSync(loadTest, 'export const =\n');
+  const syntaxRed = runAlpha(loadCheck, ['--expect-fail']);
+  assert.equal(syntaxRed.outcome, 'collection-fault');
+  assert.match(syntaxRed.collectionFault, /SyntaxError/);
+  writeFileSync(loadTest, [
+    "import assert from 'node:assert/strict';",
+    "import { test } from 'node:test';",
+    "test('intentional failed assertion', () => {",
+    "  console.log('Error [ERR_MODULE_NOT_FOUND]: Cannot find module fixture');",
+    "  console.log('SyntaxError: deliberately printed');",
+    "  assert.equal(1, 2);",
+    "});",
+  ].join('\n'));
+  const assertionRed = runAlpha(loadCheck, ['--expect-fail']);
+  assert.equal(assertionRed.outcome, 'check-failed');
+  assert.equal(assertionRed.collectionFault, undefined);
+  console.log('  ✓ Node 套件加载故障、带同名字样的断言、旧回执及三档配对行为');
+
+  console.log('回执契约：11 组通过');
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
