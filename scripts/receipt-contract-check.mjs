@@ -414,7 +414,23 @@ try {
   assert.equal(assertionRed.collectionFault, undefined);
   console.log('  ✓ Node 套件加载故障、带同名字样的断言、旧回执及三档配对行为');
 
-  console.log('回执契约：11 组通过');
+  const manualClaim = '人工：维护者已逐项走查';
+  config(dirtyRepo, 'off', 'require');
+  cite(dirtyRepo, manualClaim);
+  assert.match(manual(dirtyRepo, 1), /新增人工说明需由维护者签收/);
+  assert.match(stop(dirtyRepo)?.reason ?? '', /新增人工说明需由维护者签收/);
+  const refused = cli(dirtyRepo, 'receipt.mjs', ['--manual', card(dirtyRepo), manualClaim]);
+  assert.equal(refused.status, 2);
+  assert.match(refused.stderr, /独立交互终端/);
+  git(dirtyRepo, 'add', '--', 'work/cards/evidence.md');
+  git(dirtyRepo, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false',
+    'commit', '-qm', 'existing legacy evidence');
+  manual(dirtyRepo);
+  cite(dirtyRepo, manualClaim + '并核对真机');
+  assert.match(manual(dirtyRepo, 1), /新增人工说明需由维护者签收/);
+  console.log('  ✓ 人工说明须签收，非交互终端拒绝，HEAD 中原样旧说明仍可读');
+
+  console.log('回执契约：12 组通过');
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

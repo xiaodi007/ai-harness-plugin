@@ -183,7 +183,7 @@ CARD.push(
   ['不查引用的不变量', 'if (cited.length) problems.push(...checkInvariants(', 'if (false) problems.push(...checkInvariants('],
   ['任意编号都当不变量', ".filter((id) => prefixes.has(id.replace(/-\\d+$/, '')))", ''],
   ['回执不核对', 'problems.push(...verifyReceipt(root, id, { record: records.get(id) }).map(', '[].push(...verifyReceipt(root, id, { record: records.get(id) }).map('],
-  ['require 不要求回执', "if (!ids.length && mode === 'require' && !/人工\\s*[:：]/.test(line))", 'if (false)'],
+  ['require 不要求回执', "if (!ids.length && mode === 'require')", 'if (false)'],
   ['人工不算', "&& !/人工\\s*[:：]/.test(line))", ')'],
   ['off 也查回执', "if (mode !== 'off') {", 'if (true) {'],
   ['Stop 不查仓库上下文', 'const problems = checkCardInRepo(text, root, config, warnings, samples);', 'const problems = checkCard(text);'],

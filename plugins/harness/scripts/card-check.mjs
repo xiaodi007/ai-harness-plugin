@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { readInvariants, checkInvariants } from './invariants.mjs';
-import { verifyReceipt, writeReceipt, readReceipt, RECEIPT_ID } from './receipt.mjs';
+import { verifyReceipt, writeReceipt, readReceipt, RECEIPT_ID, MANUAL_CLAIM, MANUAL_REFERENCE } from './receipt.mjs';
 import { bindingWarning, sampleWorktree } from './receipt-fingerprint.mjs';
 import { CARD_FENCE, CARD_HEADING, CARD_STATUS, stripCardComments } from './card-markdown.mjs';
 import { updateBaseline, SYSTEM_FILE } from './invariants.mjs';
@@ -207,6 +207,10 @@ function evidenceLines(map) {
 
 function redGreenProblems(map, root, lines, records, redEvidence) {
   for (const lines of map.values()) if (lines.some((line) => filled(line.match(RED_GREEN_NA)?.[1] ?? ''))) return [];
+  lines = lines.filter((line) => !MANUAL_REFERENCE.test(line));
+  const commandIds = new Set(lines.join('\n').match(RECEIPT_ID) ?? []);
+  records = new Map([...records].filter(([id, { receipt }]) => commandIds.has(id) && receipt?.kind !== 'manual'));
+  lines = lines.map((line) => line.replace(RECEIPT_ID, (id) => records.has(id) ? id : ''));
   const paired = lines.map((line) => pairedReds(line, records));
   if ((field(map, '同类扫描', '判定') ?? '').includes('根因修复')) {
     return checkPairs(root, records, new Set(paired.flatMap((ids) => [...ids])), redEvidence);
@@ -229,7 +233,18 @@ export function redGreen(text, root) {
 
 // 内容检查之外，再对着仓库核对：不变量引用、单写者、回执、红绿。mode 取 .harness.json 的 checks.receipts（cite / require / off）。
 // 红绿按 checks.redGreen：require 进问题列表，warn（默认）进 warnings（传了才收），off 不查。
-export function checkCardInRepo(text, root, config = {}, warnings = null, samples = new Map()) {
+function committedManualClaims(cardPath, project) {
+  if (!cardPath || !project.gitRoot) return [];
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  const result = spawnSync('git', ['show', 'HEAD:' + relative(project.gitRoot, cardPath)], {
+    cwd: project.gitRoot, env: { ...env, GIT_OPTIONAL_LOCKS: '0' }, encoding: 'utf8', timeout: 2500,
+  });
+  if (result.status !== 0 || cardStatus(result.stdout) !== 'done') return [];
+  return evidenceLines(sections(result.stdout)).map((line) => line.match(EVIDENCE_LINE))
+    .filter((match) => match?.[1] === '已验证' && MANUAL_CLAIM.test(match[2])).map((match) => match[2].trim());
+}
+
+export function checkCardInRepo(text, root, config = {}, warnings = null, samples = new Map(), cardPath = null) {
   const problems = checkCard(text);
   if (!root) return problems;
   const map = sections(text);
@@ -244,13 +259,32 @@ export function checkCardInRepo(text, root, config = {}, warnings = null, sample
   const redGreenMode = config.checks?.redGreen ?? 'warn';
   if (mode === 'off' && redGreenMode === 'off') return problems;
   const lines = evidenceLines(map);
-  const verified = lines.map((line) => line.match(EVIDENCE_LINE)).filter((m) => m && m[1] === '已验证' && filled(m[2])).map((m) => m[2]);
+  const verified = lines.map((line) => line.match(EVIDENCE_LINE)).filter((m) => m && m[1] === '已验证' && filled(m[2])).map((m) => m[2].trim());
   const { project, records } = referencedReceipts(redGreenMode === 'off' ? verified : lines, root);
   const evidenceIds = new Set(verified.join('\n').match(RECEIPT_ID) ?? []);
   if (mode !== 'off') {
+    let legacy;
     for (const line of verified) {
+      const signature = line.match(MANUAL_REFERENCE);
+      if (signature) {
+        const id = signature[1];
+        const { receipt, issue } = records.get(id);
+        const claim = line.slice(0, signature.index);
+        if (!receipt) problems.push('回执·' + id + '：' + issue);
+        else if (receipt.kind !== 'manual' || receipt.claim !== claim || !cardPath || receipt.card !== relative(root, cardPath)) {
+          problems.push('回执·' + id + '：人工签收与本卡或说明不一致');
+        }
+        continue;
+      }
       const ids = line.match(RECEIPT_ID) ?? [];
-      if (!ids.length && mode === 'require' && !/人工\s*[:：]/.test(line)) problems.push(`回执（[已验证] 没引用回执，也没写「人工：」：${line.slice(0, 30)}）`);
+      if (!ids.length && mode === 'require') {
+        if (MANUAL_CLAIM.test(line)) {
+          legacy ??= committedManualClaims(cardPath, project ?? resolveProject(root));
+          const old = legacy.indexOf(line);
+          if (old !== -1) legacy.splice(old, 1);
+          else problems.push('回执（新增人工说明需由维护者签收；待确认请标为 [未验证]）');
+        } else problems.push('回执（[已验证] 没引用命令回执或人工签收：' + line.slice(0, 30) + '）');
+      }
       const reds = pairedReds(line, records);
       for (const id of ids) {
         if (reds.has(id)) continue;
@@ -271,7 +305,7 @@ export function checkCardInRepo(text, root, config = {}, warnings = null, sample
     };
     for (const id of evidenceIds) {
       const { receipt } = records.get(id);
-      if (!receipt) continue;
+      if (!receipt || receipt.kind === 'manual') continue;
       const note = bindingWarning(receipt, current);
       if (note) warnings.push(`回执·${id}：${note}`);
     }
@@ -360,7 +394,7 @@ export function stopDecision(input, now = Date.now()) {
     const text = readFileSync(path, 'utf8');
     if (exemption(text)) continue;
     const warnings = [];
-    const problems = checkCardInRepo(text, root, config, warnings, samples);
+    const problems = checkCardInRepo(text, root, config, warnings, samples, path);
     const card = relative(root, path);
     if (problems.length) failing.push({ path, card, problems });
     notes.push({ path, card, warnings });
@@ -522,10 +556,20 @@ function selfTest() {
       assert.deepEqual(checkCardInRepo(good, ctx), []);
       assert.deepEqual(checkCardInRepo(swap(evidence, '- [已落地] x —— 回执 R-1108-1599-fff\n- [未验证] y —— 没环境'), ctx), []);
     });
-    check('回执 require：[已验证] 要么带回执、要么写「人工：」；off 不查', () => {
+    check('回执 require：[已验证] 要有回执或人工签收；off 不查', () => {
       const strict = { checks: { receipts: 'require' } };
-      assert.match(checkCardInRepo(good, ctx, strict).join(), /没引用回执，也没写「人工：」/);
-      assert.deepEqual(checkCardInRepo(swap(evidence, '- [已验证] 页面导出 —— 人工：浏览器走查，截图在卡里'), ctx, strict), []);
+      assert.match(checkCardInRepo(good, ctx, strict).join(), /没引用命令回执或人工签收/);
+      const manual = '页面导出 —— 人工：浏览器走查，截图在卡里';
+      const paper = swap(evidence, '- [已验证] ' + manual);
+      assert.match(checkCardInRepo(paper, ctx, strict).join(), /新增人工说明需由维护者签收/);
+      const signedCard = resolve(ctx, 'card.md');
+      const id = 'R-1109-0930-5af';
+      writeReceipt(ctx, { kind: 'manual', id, root: ctx, gitRoot: ctx, card: 'card.md', claim: manual,
+        signedAt: '2026-12-11T00:00:00Z' });
+      const signed = swap(evidence, '- [已验证] ' + manual + ' · 签收 ' + id);
+      assert.deepEqual(checkCardInRepo(signed, ctx, strict, [], new Map(), signedCard), []);
+      assert.match(checkCardInRepo(signed, ctx, strict, [], new Map(), resolve(ctx, 'other.md')).join(), /与本卡或说明不一致/);
+      assert.match(checkCardInRepo(signed.replace('浏览器走查', '改过的说明'), ctx, strict, [], new Map(), signedCard).join(), /与本卡或说明不一致/);
       assert.deepEqual(checkCardInRepo(swap(evidence, '- [已验证] x —— 回执 R-1108-1530-a3f'), ctx, strict), []);
       assert.deepEqual(checkCardInRepo(swap(evidence, '- [已验证] x —— 回执 R-1108-1599-fff'), ctx, { checks: { receipts: 'off' } }), []);
     });
@@ -695,7 +739,7 @@ if (self && process.argv.includes('--self-test')) {
     const warnings = [];
     if (project.status === 'invalid') warnings.push(project.issue);
     const problems = why ? [] : project.status === 'configured'
-      ? checkCardInRepo(text, project.root, project.config, warnings, samples) : checkCard(text);
+      ? checkCardInRepo(text, project.root, project.config, warnings, samples, resolve(file)) : checkCard(text);
     if (problems.length) red = true;
     console.log(problems.length ? `✗ ${file}：缺 ${problems.join('、')}` : `✓ ${file}${why ? `（豁免：${why}）` : ''}`);
     for (const line of warnings) console.log(`  ⚠ ${line}（只提示，不算红）`);

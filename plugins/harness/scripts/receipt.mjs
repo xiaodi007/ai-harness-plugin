@@ -7,6 +7,7 @@ import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
+import { createInterface } from 'node:readline/promises';
 import assert from 'node:assert/strict';
 import { inside, resolveProject } from './project-scope.mjs';
 import { bindingSummary, bindWorktree, sampleWorktree } from './receipt-fingerprint.mjs';
@@ -14,6 +15,8 @@ import { bindingSummary, bindWorktree, sampleWorktree } from './receipt-fingerpr
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 export const RECEIPT_DIR = '.harness/receipts';
 export const RECEIPT_ID = /\bR-\d{4}-\d{4}-[0-9a-f]{3}\b/g;
+export const MANUAL_REFERENCE = /\s+·\s*签收 (R-\d{4}-\d{4}-[0-9a-f]{3})$/;
+export const MANUAL_CLAIM = /人工\s*[:：]\s*\S/;
 const KEEP = 8 * 1024 * 1024;
 const TAIL = 4096;
 const RESULT_PREFIX = 'HARNESS_RESULT ';
@@ -213,6 +216,47 @@ export function writeReceipt(root, receipt) {
   writeFileSync(resolve(dir, `${receipt.id}.json`), JSON.stringify(receipt, null, 2) + '\n', { flag: 'wx' });
 }
 
+function saveReceipt(root, receipt, started) {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    receipt.id = 'R-' + stamp(started) + '-' + randomBytes(2).toString('hex').slice(0, 3);
+    try {
+      writeReceipt(root, receipt);
+      return receipt;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+  }
+  throw new Error('无法分配新的回执编号');
+}
+
+async function attest(card, claim) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY || process.env.CI
+    || process.env.CLAUDECODE || process.env.CLAUDE_CODE_SESSION_ID || process.env.HARNESS_SESSION_ID) {
+    throw new Error('人工签收需由维护者在独立交互终端确认');
+  }
+  const cardPath = realpathSync(card);
+  const project = resolveProject(dirname(cardPath));
+  const { root, gitRoot } = project;
+  if (project.status !== 'configured' || project.cards.status !== 'ready'
+    || !inside(resolve(root, project.cards.dir), cardPath) || !cardPath.endsWith('.md') || !lstatSync(cardPath).isFile()) {
+    throw new Error('请选择已接入项目卡目录中的 Markdown 任务卡');
+  }
+  if (!claim || !MANUAL_CLAIM.test(claim) || MANUAL_REFERENCE.test(claim) || /[\u0000-\u001f\u007f]/.test(claim)) {
+    throw new Error('请提供证据行中 [已验证] 后面完整的「人工：」说明');
+  }
+  const prompt = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const approval = await prompt.question('任务卡 ' + relative(root, cardPath) + '\n人工验收 ' + claim + '\n输入 SIGN 确认：');
+    if (approval.trim() !== 'SIGN') throw new Error('人工签收已取消');
+  } finally { prompt.close(); }
+  const time = new Date();
+  const receipt = saveReceipt(root, {
+    kind: 'manual', root, cwd: root, gitRoot, card: relative(root, cardPath),
+    claim, signedAt: time.toISOString(),
+  }, time);
+  console.log('- [已验证] ' + claim + ' · 签收 ' + receipt.id);
+}
+
 function checkReceiptDirectory(root, { allowMissing = false } = {}) {
   for (const name of ['.harness', RECEIPT_DIR]) {
     const path = resolve(root, name);
@@ -296,16 +340,7 @@ export async function run(argv, {
   receipt.outcome = outcome(receipt);
   receipt.anomalies = fault ? [fault] : anomalies(exit, receipt.counts, body);
   if (summaryStatus.issue) receipt.anomalies.push(summaryStatus.issue);
-  for (let attempt = 0; attempt < 16; attempt++) {
-    receipt.id = `R-${stamp(started)}-${randomBytes(2).toString('hex').slice(0, 3)}`;
-    try {
-      writeReceipt(root, receipt);
-      return receipt;
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-    }
-  }
-  throw new Error('无法分配新的回执编号');
+  return saveReceipt(root, receipt, started);
 }
 
 function receiptShape(receipt, id) {
@@ -358,6 +393,16 @@ export function readReceipt(root, id, project = resolveProject(root)) {
     if (error instanceof SyntaxError) return { issue: `回执格式无效（${name}）` };
     return { issue: `回执读不了（${name}：${error.code ?? error.message}）` };
   }
+  if (receipt?.kind === 'manual') {
+    if (receipt.id !== id || typeof receipt.claim !== 'string' || !MANUAL_CLAIM.test(receipt.claim)
+      || typeof receipt.card !== 'string' || !Number.isFinite(Date.parse(receipt.signedAt))) {
+      return { issue: '人工签收格式无效（' + name + '）' };
+    }
+    if (project.issue || project.root !== receipt.root || project.gitRoot !== receipt.gitRoot || root !== receipt.root) {
+      return { issue: '人工签收项目归属不符（' + name + '）' };
+    }
+    return { receipt, gitRoot: project.gitRoot };
+  }
   if (!receiptShape(receipt, id)) return { issue: `回执格式无效（${name}）` };
   if (project.issue || !belongsToProject(receipt, project)) return { issue: `回执项目归属不符（${name}）` };
   return { receipt, gitRoot: project.gitRoot };
@@ -372,6 +417,7 @@ export function loadReceipt(root, id) {
 export function verifyReceipt(root, id, { red = false, record = readReceipt(root, id) } = {}) {
   const { receipt, issue, gitRoot } = record;
   if (!receipt) return [`${id}：${issue}`];
+  if (receipt.kind === 'manual') return [id + '：人工签收不能充当命令执行回执'];
   const problems = [];
   const fault = executionFault(receipt);
   const collection = red && !fault ? collectionFault(receipt) : null;
@@ -556,10 +602,19 @@ async function selfTest() {
   console.log(`回执自测：${count} 项通过`);
 }
 
-const USAGE = '用法：node receipt.mjs [--root <目录>] [--expect-fail] [--result-summary] -- <命令…>';
+const USAGE = '用法：node receipt.mjs [--root <目录>] [--expect-fail] [--result-summary] -- <命令…>\n'
+  + '人工签收：node receipt.mjs --manual <任务卡.md> <人工说明>';
 const self = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (self && process.argv.length === 3 && process.argv[2] === '--self-test') {
   await selfTest();
+} else if (self && process.argv[2] === '--manual') {
+  try {
+    if (process.argv.length !== 5) throw new Error('请指定任务卡与人工说明');
+    await attest(process.argv[3], process.argv[4].trim());
+  } catch (error) {
+    console.error('回执：' + error.message + '\n' + USAGE);
+    process.exitCode = 2;
+  }
 } else if (self) {
   try {
     const dash = process.argv.indexOf('--', 2);
