@@ -19,6 +19,7 @@ import { updateBaseline, SYSTEM_FILE } from './invariants.mjs';
 import { inside, resolveProject } from './project-scope.mjs';
 import { consumerDiffWarnings } from './consumer-diff.mjs';
 import { deliveryChanges } from './delivery-scope.mjs';
+import { pathReceiptWarnings } from './path-receipts.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const EXEMPT_LINE = /^\s*(?:[-*]\s*)?校验豁免\s*[:：]\s*(\S.*)$/;
@@ -238,11 +239,19 @@ export function checkCardInRepo(text, root, config = {}, warnings = null, sample
   }
   const mode = config.checks?.receipts ?? 'cite';
   const redGreenMode = config.checks?.redGreen ?? 'warn';
-  if (mode === 'off' && redGreenMode === 'off') return problems;
+  const pathMode = warnings && config.pathReceipts?.mode === 'warn' && cardStatus(text) === 'done';
+  if (mode === 'off' && redGreenMode === 'off' && !pathMode) return problems;
   const lines = evidenceLines(map);
   const verified = lines.map((line) => line.match(EVIDENCE_LINE)).filter((m) => m && m[1] === '已验证' && filled(m[2])).map((m) => m[2].trim());
   const { project, records } = referencedReceipts(redGreenMode === 'off' ? verified : lines, root);
   const evidenceIds = new Set(verified.join('\n').match(RECEIPT_ID) ?? []);
+  // 一次手动校验或 Stop 中，各卡共享同一配置根的现状采样。
+  const current = () => {
+    if (!samples.has(root)) samples.set(root, sampleWorktree(project ?? resolveProject(root)));
+    return samples.get(root);
+  };
+  if (pathMode) warnings.push(...pathReceiptWarnings(root, config.pathReceipts, config.receiptScope?.exclude,
+    records, evidenceIds, current, samples, base));
   if (mode !== 'off') {
     let legacy;
     for (const line of verified) {
@@ -279,11 +288,6 @@ export function checkCardInRepo(text, root, config = {}, warnings = null, sample
     else if (warnings) warnings.push(...found);
   }
   if (mode !== 'off' && warnings) {
-    // 一次手动校验或 Stop 中，各卡共享同一配置根的现状采样。
-    const current = () => {
-      if (!samples.has(root)) samples.set(root, sampleWorktree(project));
-      return samples.get(root);
-    };
     for (const id of evidenceIds) {
       const { receipt } = records.get(id);
       if (!receipt || receipt.kind === 'manual') continue;

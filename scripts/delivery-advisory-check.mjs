@@ -108,6 +108,84 @@ try {
     assert.doesNotMatch(manual(), /消费点差集|消费者待回扫|Git 差异未见改动/);
   }
   console.log('交付提示契约：消费点路径、INV 查询、已提交差集与 warn 档通过');
+
+  const checkDir = resolve(project, 'checks');
+  const workbench = resolve(project, 'src/high-risk/workbench.js');
+  const rule = {
+    paths: ['src/high-risk/**'], exclude: ['**/*.test.js'],
+    commandPrefix: [process.execPath, 'probe.mjs'], cwd: 'checks',
+  };
+  const pathConfig = {
+    checks: { receipts: 'off', redGreen: 'off' },
+    pathReceipts: { mode: 'warn', rules: [rule] },
+  };
+  config(pathConfig);
+  write(resolve(project, '.gitignore'), '.harness/\n');
+  const probe = [
+    'const kind = process.argv[2];',
+    "const failed = kind === 'fail' ? 1 : 0;",
+    "const passed = kind === 'zero' || failed ? 0 : 2;",
+    'process.exitCode = Number(Boolean(failed));',
+    "console.log('HARNESS_RESULT ' + JSON.stringify({ version: 1, exit: process.exitCode, passed, failed, skipped: 0 }));",
+  ].join('\n');
+  write(resolve(checkDir, 'probe.mjs'), probe);
+  write(resolve(project, 'probe.mjs'), probe);
+  write(workbench, '// base\n');
+  const excluded = resolve(project, 'src/high-risk/fixture.test.js');
+  write(excluded, '// base fixture\n');
+  git('add', '--', 'apps/alpha/.gitignore', 'apps/alpha/.harness.json', 'apps/alpha/probe.mjs', 'apps/alpha/checks', 'apps/alpha/src/high-risk');
+  commit('path receipt baseline');
+  const pathBase = git('rev-parse', 'HEAD');
+  const finish = (evidence = '- [未验证] 待查') => write(card, [
+    '# 路径回执', '- 状态：done', '', '## 契约', '- 验收剧本：回执覆盖高风险路径',
+    '- 改什么：工作台行为', '- 保住什么：既有权限', '', '## 同类扫描',
+    '- 同类扫描：检查工作台入口和依赖', '- 判定：样例补丁', '', '## 证据', evidence,
+    '', '## 交接', '- 别重做：保留原权限', '',
+  ].join('\n'));
+  finish();
+  write(excluded, '// only excluded change\n');
+  assert.doesNotMatch(stop(), /路径回执/);
+  write(workbench, '// actual production change\n');
+  assert.match(stop(), /路径回执.*workbench\.js.*checks.*缺少匹配命令/);
+  assert.match(manual(), /路径回执.*只提示，不算红/);
+  const receipt = ({ cwd = checkDir, mode = 'pass', structured = true, argv = [...rule.commandPrefix, mode] } = {}) => {
+    const result = cli('receipt', [...(structured ? ['--result-summary'] : []), '--', ...argv], cwd);
+    assert.equal(result.status, mode === 'fail' ? 1 : 0, result.stderr || result.stdout);
+    const id = result.stdout.match(/^回执 (R-\S+):/m)?.[1];
+    assert.ok(id, result.stdout);
+    return id;
+  };
+  const cite = (id) => finish('- [已验证] 回执 ' + id);
+  cite(receipt({ cwd: project }));
+  assert.match(stop(), /缺少匹配命令和执行目录/);
+  cite(receipt({ argv: [process.execPath, '-e', "console.log('HARNESS_RESULT ' + JSON.stringify({version:1,exit:0,passed:2,failed:0,skipped:0}))"] }));
+  assert.match(stop(), /缺少匹配命令和执行目录/);
+  cite(receipt({ structured: false }));
+  assert.match(stop(), /缺少有效的 HARNESS_RESULT/);
+  cite(receipt({ mode: 'zero' }));
+  assert.match(stop(), /路径回执/);
+  cite(receipt({ mode: 'fail' }));
+  assert.match(stop(), /匹配回执未通过执行校验/);
+  const green = receipt();
+  finish('- [已发现] 回执 ' + green + '\n- [未验证] 待查');
+  assert.match(stop(), /缺少匹配命令和执行目录/);
+  cite(green);
+  assert.doesNotMatch(stop(), /路径回执/);
+  assert.doesNotMatch(manual(), /路径回执：/);
+  config({ ...pathConfig, receiptScope: { exclude: ['src/high-risk/workbench.js'] } });
+  cite(receipt());
+  assert.match(stop(), /receiptScope\.exclude 排除/);
+  config(pathConfig);
+  cite(green);
+  write(workbench, '// changed after the test\n');
+  assert.match(stop(), /路径回执.*回执已过期/);
+  git('add', '--', 'apps/alpha/src/high-risk');
+  commit('commit the high-risk change');
+  assert.doesNotMatch(stop(), /路径回执/);
+  assert.match(manual(['--base', pathBase]), /路径回执.*回执已过期/);
+  config({ ...pathConfig, pathReceipts: { ...pathConfig.pathReceipts, mode: 'block' } });
+  assert.doesNotMatch(manual(['--base', pathBase]), /路径回执：/);
+  console.log('交付提示契约：单条路径规则、命令和目录、结构化证据及时效通过');
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
