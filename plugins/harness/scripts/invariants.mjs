@@ -20,7 +20,7 @@ const gitEnv = () => ({ ...Object.fromEntries(Object.entries(process.env).filter
 const git = (cwd, args) => spawnSync('git', args, { cwd, encoding: 'utf8', env: gitEnv(), maxBuffer: 64 * 1024 * 1024 });
 
 // 按未转义的 | 切表格行；单元格里的 \| 还原成 |，外层反引号去掉。
-export function cells(line) {
+export function cells(line, unwrap = true) {
   const parts = [];
   let current = '';
   const body = line.trim().replace(/^\|/, '').replace(/\|$/, '');
@@ -31,7 +31,8 @@ export function cells(line) {
   }
   parts.push(current);
   // 「—」「-」表示空。
-  return parts.map((cell) => cell.trim().replace(/^`([^`]*)`$/, '$1').trim()).map((cell) => (/^[—-]$/.test(cell) ? '' : cell));
+  return parts.map((cell) => (unwrap ? cell.trim().replace(/^`([^`]*)`$/, '$1') : cell).trim())
+    .map((cell) => (/^[—-]$/.test(cell) ? '' : cell));
 }
 
 // 取某个「## 标题」节里的第一张表，按表头名返回行对象。

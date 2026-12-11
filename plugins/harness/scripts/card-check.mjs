@@ -17,6 +17,8 @@ import { sections, cardStatus, EVIDENCE_LINE, RULE_ID, field, filled, findSectio
 export { sections, cardStatus, EVIDENCE_LINE, FIELD_LINE, RULE_ID, field, filled, findSection } from './card-markdown.mjs';
 import { updateBaseline, SYSTEM_FILE } from './invariants.mjs';
 import { inside, resolveProject } from './project-scope.mjs';
+import { consumerDiffWarnings } from './consumer-diff.mjs';
+import { deliveryChanges } from './delivery-scope.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const EXEMPT_LINE = /^\s*(?:[-*]\s*)?校验豁免\s*[:：]\s*(\S.*)$/;
@@ -26,7 +28,6 @@ const STOP_WINDOW_HOURS = 6;
 const TABLE_ROW = /^\s*\|(.+)\|\s*$/;
 const TABLE_SEP = /^\s*\|[\s:|-]+\|\s*$/;
 const NEW_SHAPE = /^是/;
-const LOCAL_CHANGES = Symbol('local changes');
 const isNewShape = (map) => NEW_SHAPE.test((field(map, '', '新形态') ?? '').trim());
 
 function hasFilledTableRow(lines) {
@@ -208,14 +209,7 @@ function newShapeWarning(root, map, rows, samples, localStop) {
   const declared = field(map, '同类扫描', '改动路径') ?? '';
   let paths = [...declared.matchAll(/`([^`]+)`/g)].map((match) => relative(root, resolve(root, match[1])));
   if (!paths.length && localStop) {
-    if (!samples.has(LOCAL_CHANGES)) {
-      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-      const git = (args) => spawnSync('git', args, { cwd: root, env: { ...env, GIT_OPTIONAL_LOCKS: '0' }, encoding: 'utf8', timeout: 2500 });
-      const sources = [git(['diff', '--relative', '--name-only', '--no-renames', '-z', 'HEAD', '--', '.']),
-        git(['ls-files', '--others', '--exclude-standard', '-z', '--', '.'])];
-      samples.set(LOCAL_CHANGES, sources.flatMap(({ status, stdout }) => status === 0 ? stdout.split('\0').filter(Boolean) : []));
-    }
-    paths = samples.get(LOCAL_CHANGES);
+    paths = [...(deliveryChanges(root, samples).paths ?? [])];
   }
   paths = paths.filter((path) => path && inside(root, resolve(root, path)));
   const authorities = new Set(rows.map((row) => row['权威实现']?.split('#')[0].trim()).filter(Boolean)
@@ -226,7 +220,7 @@ function newShapeWarning(root, map, rows, samples, localStop) {
   return modules.size >= 2 ? '工作区或卡片涉及多个代码目录 ' + [...modules].slice(0, 3).join('、') + '，请确认是否应标「新形态：是」' : null;
 }
 
-export function checkCardInRepo(text, root, config = {}, warnings = null, samples = new Map(), cardPath = null, localStop = false) {
+export function checkCardInRepo(text, root, config = {}, warnings = null, samples = new Map(), cardPath = null, localStop = false, base = 'HEAD') {
   const problems = checkCard(text);
   if (!root) return problems;
   const map = sections(text);
@@ -234,6 +228,7 @@ export function checkCardInRepo(text, root, config = {}, warnings = null, sample
   if (warnings) {
     const warning = newShapeWarning(root, map, rows, samples, localStop);
     if (warning) warnings.push(warning);
+    if (config.checks?.consumerDiff === 'warn') warnings.push(...consumerDiffWarnings(root, map, rows, samples, base));
   }
   if (rows.length) {
     // 只认和表里 ID 同前缀的编号（如 INV-），别的编号（需求号、决策号）是自然语言，不当不变量查。
@@ -725,8 +720,13 @@ if (self && process.argv.includes('--self-test')) {
     if (decision) process.stdout.write(JSON.stringify(decision) + '\n');
   } catch (error) { process.stdout.write(JSON.stringify({ systemMessage: `harness 交付校验读取失败：${String(error.message ?? error).slice(0, 140)}` }) + '\n'); }
 } else if (self) {
-  const files = process.argv.slice(2).filter((arg) => !arg.startsWith('--'));
-  if (!files.length) { console.error('用法：node card-check.mjs <任务卡.md…> | --stop | --self-test'); process.exit(2); }
+  const args = process.argv.slice(2);
+  const baseIndex = args.indexOf('--base');
+  const base = baseIndex < 0 ? 'HEAD' : args[baseIndex + 1];
+  const files = args.filter((arg, i) => !arg.startsWith('--') && (baseIndex < 0 || i !== baseIndex + 1));
+  if (!files.length || !base || base.startsWith('-')) {
+    console.error('用法：node card-check.mjs [--base <提交>] <任务卡.md…>'); process.exit(2);
+  }
   let red = false;
   const samples = new Map();
   for (const file of files) {
@@ -737,7 +737,7 @@ if (self && process.argv.includes('--self-test')) {
     const warnings = [];
     if (project.status === 'invalid') warnings.push(project.issue);
     const problems = why ? [] : project.status === 'configured'
-      ? checkCardInRepo(text, project.root, project.config, warnings, samples, physicalFile) : checkCard(text);
+      ? checkCardInRepo(text, project.root, project.config, warnings, samples, physicalFile, false, base) : checkCard(text);
     if (problems.length) red = true;
     console.log(problems.length ? `✗ ${file}：缺 ${problems.join('、')}` : `✓ ${file}${why ? `（豁免：${why}）` : ''}`);
     for (const line of warnings) console.log(`  ⚠ ${line}（只提示，不算红）`);
