@@ -431,7 +431,7 @@ try {
   const signedId = 'R-0101-0000-ed1';
   put(receiptPath(dirtyRepo, signedId), {
     id: signedId, kind: 'manual', root: dirtyRepo, gitRoot: dirtyRepo, card: 'work/cards/evidence.md',
-    claim: manualClaim, signedAt: '2026-12-11T00:00:00Z',
+    claim: '红绿检查 —— ' + manualClaim, signedAt: '2026-12-11T00:00:00Z',
   });
   cite(dirtyRepo, manualClaim + ' · 签收 ' + signedId);
   const alias = resolve(tmp, 'receipt-alias');

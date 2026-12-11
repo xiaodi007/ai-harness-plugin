@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { dirname, resolve, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
-import { sections, cardStatus } from './card-check.mjs';
+import { sections, cardStatus } from './card-markdown.mjs';
 import { harnessDir, sessionId } from './receipt.mjs';
 import { resolveProject } from './project-scope.mjs';
 
