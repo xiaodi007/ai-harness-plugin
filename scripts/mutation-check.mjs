@@ -170,7 +170,7 @@ const BRIEFS = [
   ['不读简报字段', 'if (m && BRIEF_FIELDS.includes(m[1].trim()))', 'if (false)'],
   ['active 也算', "if (cardStatus(text) === 'done') out.push(", 'if (cardStatus(text)) out.push('],
   ['不看 archive', "if (rel === dir ? name === 'archive' : true) walk(path);", ''],
-  ['模板也算', "|| name.startsWith('_') || stat.mtimeMs < since) continue;", '|| stat.mtimeMs < since) continue;'],
+  ['模板也算', "|| name.startsWith('_')) continue;", ') continue;'],
   ['不按时间过滤', 'if (day === null ? stat.mtimeMs < since : day < sinceDay || (day === sinceDay && since > sinceDay && stat.mtimeMs < since)) continue;', ''],
   ['不排序', 'return out.sort((a, b) => b.at - a.at || a.path.localeCompare(b.path));', 'return out;'],
   ['未接入也报', "if (project.status !== 'configured' || project.cards.status !== 'ready') return 0;\n  const { root, cards } = project;", "if (project.issue || project.cards?.issue) return 0;\n  const { root, cards = { dir: DEFAULT_CARD_DIR } } = project;"],
@@ -187,9 +187,9 @@ CARD.push(
   ['任意编号都当不变量', ".filter((id) => prefixes.has(id.replace(/-\\d+$/, '')))", ''],
   ['回执不核对', 'problems.push(...verifyReceipt(root, id, { record: records.get(id) }).map(', '[].push(...verifyReceipt(root, id, { record: records.get(id) }).map('],
   ['require 不要求回执', "if (!ids.length && mode === 'require')", 'if (false)'],
-  ['人工不算', "&& !/人工\\s*[:：]/.test(line))", ')'],
+  ['人工签收不算', "receipt.kind !== 'manual' || receipt.claim !== claim", "receipt.kind === 'manual' || receipt.claim !== claim"],
   ['off 也查回执', "if (mode !== 'off') {", 'if (true) {'],
-  ['Stop 不查仓库上下文', 'const problems = checkCardInRepo(text, root, config, warnings, samples);', 'const problems = checkCard(text);'],
+  ['Stop 不查仓库上下文', 'const problems = checkCardInRepo(text, root, config, warnings, samples, path, true);', 'const problems = checkCard(text);'],
   ['回执时效提示也拦', 'if (note) warnings.push(', 'if (note) problems.push('],
 );
 
