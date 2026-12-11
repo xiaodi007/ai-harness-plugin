@@ -125,7 +125,7 @@ claude --plugin-dir ./plugins/harness
 
 - 字段校验挡得住空着不填，挡不住敷衍了事，抽查还得靠人。
 - 测试锁只看得到 Edit、Write、MultiEdit；用 Bash（`sed -i`、重定向）改文件，它看不见。
-- Stop 校验按文件修改时间判断哪些卡是最近改的，分不出是哪个会话改的。
+- Git 项目的 Stop 校验检查最近编辑、相对 HEAD 刚在工作区标为 done 的卡，包括暂存和未跟踪的卡。若先提交再结束会话，请在提交前手动查卡。
 - `project-methodology` 技能和 `/harness:init` 的一部分步骤会去读本地的方法论文档目录（`HARNESS_METHODOLOGY_DIR`）。这些文档**不在**本仓库里；没有它们插件照样能用，只是这两处能参考的东西少一些。
 
 ## 开发

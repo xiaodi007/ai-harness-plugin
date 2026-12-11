@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -53,6 +53,7 @@ try {
   const git = (cwd, ...args) => {
     const result = spawnSync('git', args, { cwd, env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr || result.error?.message);
+    return result.stdout;
   };
   git(repo, 'init', '-q');
   const run = (hook, input) => {
@@ -215,7 +216,85 @@ try {
   const defaultScope = run(sessionStart[0], payload('SessionStart', { cwd: child.cwd }));
   assert.match(defaultScope.hookSpecificOutput.additionalContext, /cardDir 默认为 docs\/tasks/);
   assert.doesNotMatch(defaultScope.hookSpecificOutput.additionalContext, /旧目录确认/);
-  console.log('hook 契约及寻址检查：4 个入口、嵌套项目、简报和接入通过');
+  const delivery = resolve(tmp, 'delivery');
+  const deliveryCards = resolve(delivery, 'custom [cards]');
+  const cardPath = 'custom [cards]/本次交付.md';
+  const commit = (message) => git(delivery, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgsign=false', 'commit', '-qm', message);
+  const deliveryStop = (cwd, id) => run(stop[0], payload('Stop', { cwd, session_id: id }));
+  mkdirSync(deliveryCards, { recursive: true });
+  git(delivery, 'init', '-q');
+  writeFileSync(resolve(delivery, '.gitignore'), '.harness/\n');
+  writeFileSync(resolve(delivery, '.harness.json'), JSON.stringify({ cardDir: 'custom [cards]' }));
+  const active = '# 本次交付\n- 状态：active\n';
+  const incomplete = '# 本次交付\n- 状态：done\n';
+  writeFileSync(resolve(delivery, cardPath), incomplete);
+  git(delivery, '--literal-pathspecs', 'add', '--', cardPath);
+  assert.equal(deliveryStop(delivery, 'staged-done-with-no-head')?.decision, 'block');
+  writeFileSync(resolve(delivery, cardPath), active);
+  git(delivery, 'add', '--', '.');
+  commit('active card');
+  writeFileSync(resolve(delivery, cardPath), incomplete);
+  assert.equal(deliveryStop(delivery, 'unstaged-done')?.decision, 'block');
+  git(delivery, '--literal-pathspecs', 'add', '--', cardPath);
+  assert.equal(deliveryStop(delivery, 'staged-done')?.decision, 'block');
+  writeFileSync(resolve(delivery, cardPath), active);
+  assert.equal(deliveryStop(delivery, 'reverted-in-worktree'), null);
+  const fence = String.fromCharCode(96).repeat(3);
+  writeFileSync(resolve(delivery, cardPath), '# 示例\n\n' + fence + '\n- 状态：done\n' + fence + '\n');
+  assert.equal(deliveryStop(delivery, 'example-done'), null);
+  git(delivery, '--literal-pathspecs', 'restore', '--staged', '--', cardPath);
+  writeFileSync(resolve(delivery, cardPath), active);
+  const newCard = resolve(deliveryCards, '新卡.md');
+  writeFileSync(newCard, incomplete);
+  assert.match(deliveryStop(delivery, 'untracked-done')?.reason ?? '', /新卡\.md/);
+  const old = new Date(Date.now() - 7 * 3600_000);
+  utimesSync(newCard, old, old);
+  assert.equal(deliveryStop(delivery, 'old-done'), null);
+  rmSync(newCard);
+
+  const receipt = runScript('receipt.mjs', delivery, ['--', process.execPath, '-e', '']);
+  assert.equal(receipt.status, 0, receipt.stderr);
+  const id = receipt.stdout.match(/R-\d{4}-\d{4}-[0-9a-f]{3}/)?.[0];
+  assert.ok(id, receipt.stdout);
+  const finished = incomplete + [
+    '', '## 契约', '- 验收剧本：输入可通过', '- 改什么：演示改动', '- 保住什么：原有分支',
+    '', '## 同类扫描', '- 同类扫描：检查其他视图沿用默认', '- 判定：样例补丁',
+    '', '## 证据', '- [已验证] 回执 ' + id,
+    '', '## 类别债', '- 无', '', '## 交接', '- 别重做：沿用默认', '',
+  ].join('\n');
+  writeFileSync(resolve(delivery, cardPath), finished);
+  git(delivery, '--literal-pathspecs', 'add', '--', cardPath);
+  commit('completed card with local receipt');
+  assert.equal(deliveryStop(delivery, 'commit-before-stop'), null);
+  const missingEvidence = finished.replace(id, 'R-0101-0000-fff');
+  writeFileSync(resolve(delivery, cardPath), missingEvidence);
+  assert.equal(deliveryStop(delivery, 'edited-historical-card'), null);
+  git(delivery, '--literal-pathspecs', 'restore', '--', cardPath);
+  git(delivery, '--literal-pathspecs', 'mv', '--', cardPath, 'custom [cards]/已归类.md');
+  writeFileSync(resolve(deliveryCards, '已归类.md'), missingEvidence);
+  assert.equal(deliveryStop(delivery, 'renamed-historical-card'), null);
+  git(delivery, '--literal-pathspecs', 'mv', '--', 'custom [cards]/已归类.md', cardPath);
+  const deliveryLinked = resolve(tmp, 'delivery-linked');
+  git(delivery, 'worktree', 'add', '--detach', '-q', deliveryLinked, 'HEAD');
+  assert.equal(git(deliveryLinked, 'status', '--porcelain'), '');
+  assert.equal(deliveryStop(deliveryLinked, 'checked-out-done-cite'), null);
+  writeFileSync(resolve(deliveryLinked, '.harness.json'),
+    JSON.stringify({ cardDir: 'custom [cards]', checks: { receipts: 'require' } }));
+  assert.equal(deliveryStop(deliveryLinked, 'checked-out-done-require'), null);
+  const manual = runScript('card-check.mjs', deliveryLinked, [cardPath]);
+  assert.equal(manual.status, 1, manual.stderr);
+  assert.match(manual.stdout, /找不到回执.*当前工作树本地/);
+  writeFileSync(resolve(deliveryLinked, 'custom [cards]/另结新卡.md'), finished);
+  assert.match(deliveryStop(deliveryLinked, 'linked-local-done')?.reason ?? '', /找不到回执.*当前工作树本地/);
+  writeFileSync(newCard, incomplete);
+  git(delivery, 'add', '--', '.');
+  commit('done card committed before the hook');
+  assert.equal(deliveryStop(delivery, 'committed-with-missing-evidence'), null);
+  writeFileSync(resolve(delivery, '.git/index'), 'broken index');
+  assert.match(deliveryStop(delivery, 'unreadable-git-state')?.systemMessage ?? '', /无法判定本地任务卡是否转为 done/);
+
+  console.log('hook 契约及寻址检查：4 个入口、嵌套项目、简报、接入和本地结卡通过');
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

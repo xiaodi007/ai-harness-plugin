@@ -280,7 +280,7 @@ export function checkCardInRepo(text, root, config = {}, warnings = null, sample
 }
 
 // 近几小时改过、且状态是 done 的卡；只看卡目录顶层，archive 里的不管。
-export function recentDoneCards(root, dir, now = Date.now(), hours = STOP_WINDOW_HOURS) {
+export function recentDoneCards(root, dir, now = Date.now(), hours = STOP_WINDOW_HOURS, candidates = null) {
   const base = resolve(root, dir);
   let names;
   try { names = readdirSync(base); } catch { return []; }
@@ -288,6 +288,7 @@ export function recentDoneCards(root, dir, now = Date.now(), hours = STOP_WINDOW
   for (const name of names.sort()) {
     if (!name.endsWith('.md') || name === 'README.md' || name.startsWith('_')) continue;
     const path = resolve(base, name);
+    if (candidates && !candidates.has(path)) continue;
     try {
       const stat = statSync(path);
       if (!stat.isFile() || now - stat.mtimeMs > hours * 3600000) continue;
@@ -295,6 +296,36 @@ export function recentDoneCards(root, dir, now = Date.now(), hours = STOP_WINDOW
     } catch { /* 读不了的卡跳过，不拦会话。 */ }
   }
   return out;
+}
+
+function localDoneCards({ root, gitRoot, cards }, now) {
+  if (!gitRoot) return recentDoneCards(root, cards.dir, now);
+  const scope = relative(gitRoot, resolve(root, cards.dir)) || '.';
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  const git = (args, { unborn = false } = {}) => {
+    const result = spawnSync('git', ['--literal-pathspecs', ...args], {
+      cwd: gitRoot, env: { ...env, GIT_OPTIONAL_LOCKS: '0' }, encoding: 'utf8', timeout: 2500,
+    });
+    if (result.status === 0) return result.stdout;
+    if (unborn && result.status === 1 && !result.stderr) return '';
+    throw new Error(result.error?.message || result.stderr?.trim() || 'Git 退出 ' + result.status);
+  };
+  const head = git(['rev-parse', '--verify', '--quiet', 'HEAD'], { unborn: true }).trim();
+  const newFiles = git(['ls-files', '-z', '--others', '--exclude-standard', ...(!head ? ['--cached'] : []), '--', scope]);
+  const candidates = new Map(newFiles.split('\0').filter(Boolean).map((path) => [resolve(gitRoot, path), null]));
+  if (head) {
+    const changes = git(['diff', '--name-status', '-z', '--find-renames', '--no-ext-diff', '--no-textconv', head, '--', scope]).split('\0');
+    for (let i = 0; i < changes.length - 1;) {
+      const status = changes[i++];
+      const previous = changes[i++];
+      const path = /^[RC]/.test(status) ? changes[i++] : previous;
+      if (status !== 'D') candidates.set(resolve(gitRoot, path), status === 'A' ? null : previous);
+    }
+  }
+  return recentDoneCards(root, cards.dir, now, STOP_WINDOW_HOURS, candidates).filter((path) => {
+    const previous = candidates.get(path);
+    return previous === null || cardStatus(git(['show', head + ':' + previous])) !== 'done';
+  });
 }
 
 const stateFile = (session) => resolve(process.env.TMPDIR || tmpdir(), 'harness-card-check', `${String(session || 'unknown').replace(/[^\w.-]/g, '_')}.json`);
@@ -319,7 +350,13 @@ export function stopDecision(input, now = Date.now()) {
   const failing = [];
   const notes = [];
   const samples = new Map();
-  for (const path of recentDoneCards(root, dir, now)) {
+  let done;
+  try {
+    done = localDoneCards(project, now);
+  } catch (error) {
+    return { systemMessage: 'harness 无法判定本地任务卡是否转为 done：' + String(error.message ?? error).slice(0, 140) };
+  }
+  for (const path of done) {
     const text = readFileSync(path, 'utf8');
     if (exemption(text)) continue;
     const warnings = [];

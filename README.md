@@ -127,7 +127,7 @@ Environment variables:
 
 - Fields can stop *empty* answers, not *lazy* ones. Spot-checks are still yours to do.
 - The test lock only sees Edit, Write and MultiEdit. Edits made through Bash (`sed -i`, redirects) get past it.
-- The Stop check decides which cards are recent by file modification time. It does not know which session changed them.
+- In Git projects, Stop checks recently edited cards that are newly marked done in the working tree relative to HEAD, including staged and untracked cards. Run the manual check before committing a done card if Stop has not run yet.
 - The `project-methodology` skill and parts of `/harness:init` point to a local folder of methodology documents (`HARNESS_METHODOLOGY_DIR`). Those documents are **not** part of this repository. The plugin still works without them; those two features just have less to work with.
 
 ## Development
