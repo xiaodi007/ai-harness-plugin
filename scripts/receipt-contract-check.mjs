@@ -22,8 +22,8 @@ const card = (project) => resolve(project, 'work/cards/evidence.md');
 const receiptPath = (project, id) => resolve(project, '.harness/receipts', id + '.json');
 const json = (path) => JSON.parse(readFileSync(path, 'utf8'));
 const put = (path, value) => writeFileSync(path, JSON.stringify(value) + '\n');
-const config = (project, redGreen, receipts = 'cite') => put(resolve(project, '.harness.json'), {
-  cardDir: 'work/cards', checks: { cardOnDone: 'block', redGreen, receipts },
+const config = (project, redGreen, receipts = 'cite', manualSignoffLegacyBase) => put(resolve(project, '.harness.json'), {
+  cardDir: 'work/cards', checks: { cardOnDone: 'block', redGreen, receipts, manualSignoffLegacyBase },
 });
 const receiptArgs = (source) => [process.execPath, '--input-type=module', '-e', source];
 const exec = (cwd, bin, args, input) => {
@@ -34,6 +34,7 @@ const exec = (cwd, bin, args, input) => {
 const git = (cwd, ...args) => {
   const result = exec(cwd, 'git', args);
   assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
 };
 const cli = (cwd, script, args) => exec(cwd, process.execPath, [resolve(scripts, script), ...args]);
 function run(cwd, owner, argv, flags = [], expectedExit = 0) {
@@ -83,8 +84,8 @@ function cite(project, ...ids) {
 - 别重做：无需复制同级项目回执
 `);
 }
-function manual(project, expectedExit = 0) {
-  const result = cli(repo, 'card-check.mjs', [card(project)]);
+function manual(project, expectedExit = 0, ...options) {
+  const result = cli(repo, 'card-check.mjs', [...options, card(project)]);
   assert.equal(result.status, expectedExit, result.stderr || result.stdout);
   return result.stdout;
 }
@@ -415,19 +416,47 @@ try {
   console.log('  ✓ Node 套件加载故障、带同名字样的断言、旧回执及三档配对行为');
 
   const manualClaim = '人工：维护者已逐项走查';
+  const unsigned = /新增人工说明需由维护者签收/;
+  const beforeLegacy = git(dirtyRepo, 'rev-parse', 'HEAD');
   config(dirtyRepo, 'off', 'require');
   cite(dirtyRepo, manualClaim);
-  assert.match(manual(dirtyRepo, 1), /新增人工说明需由维护者签收/);
-  assert.match(stop(dirtyRepo)?.reason ?? '', /新增人工说明需由维护者签收/);
+  assert.match(manual(dirtyRepo, 1), unsigned);
+  assert.match(stop(dirtyRepo)?.reason ?? '', unsigned);
   const refused = cli(dirtyRepo, 'receipt.mjs', ['--manual', card(dirtyRepo), manualClaim]);
   assert.equal(refused.status, 2);
   assert.match(refused.stderr, /独立交互终端/);
   git(dirtyRepo, 'add', '--', 'work/cards/evidence.md');
   git(dirtyRepo, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false',
     'commit', '-qm', 'existing legacy evidence');
+  const legacyBase = git(dirtyRepo, 'rev-parse', 'HEAD');
+  assert.match(manual(dirtyRepo, 1, '--base', 'HEAD'), unsigned);
+  config(dirtyRepo, 'off', 'require', 'HEAD');
+  assert.match(manual(dirtyRepo, 1), unsigned);
+  config(dirtyRepo, 'off', 'require', legacyBase);
   manual(dirtyRepo);
+  manual(dirtyRepo, 0, '--base', legacyBase);
+  manual(dirtyRepo, 0, '--base', 'HEAD');
+  assert.match(manual(dirtyRepo, 1, '--base', beforeLegacy), unsigned);
+  const legacyCard = readFileSync(card(dirtyRepo), 'utf8');
+  const legacyLine = `- [已验证] 红绿检查 —— ${manualClaim}`;
+  writeFileSync(card(dirtyRepo), legacyCard.replace(legacyLine, legacyLine + '\n' + legacyLine));
+  assert.match(manual(dirtyRepo, 1), unsigned);
   cite(dirtyRepo, manualClaim + '并核对真机');
-  assert.match(manual(dirtyRepo, 1), /新增人工说明需由维护者签收/);
+  assert.match(manual(dirtyRepo, 1), unsigned);
+  git(dirtyRepo, 'add', '--', 'work/cards/evidence.md');
+  git(dirtyRepo, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false',
+    'commit', '-qm', 'new unsigned manual evidence');
+  assert.match(manual(dirtyRepo, 1), unsigned);
+  assert.match(manual(dirtyRepo, 1, '--base', legacyBase), unsigned);
+  assert.match(manual(dirtyRepo, 1, '--base', 'HEAD'), unsigned);
+  writeFileSync(card(dirtyRepo), legacyCard);
+  manual(dirtyRepo);
+  const copiedLegacyCard = resolve(dirname(card(dirtyRepo)), 'copied-claim.md');
+  writeFileSync(copiedLegacyCard, legacyCard);
+  const copiedClaim = cli(repo, 'card-check.mjs', ['--base', legacyBase, copiedLegacyCard]);
+  assert.equal(copiedClaim.status, 1, copiedClaim.stdout || copiedClaim.stderr);
+  assert.match(copiedClaim.stdout, unsigned);
+  rmSync(copiedLegacyCard);
   const signedId = 'R-0101-0000-ed1';
   put(receiptPath(dirtyRepo, signedId), {
     id: signedId, kind: 'manual', root: dirtyRepo, gitRoot: dirtyRepo, card: 'work/cards/evidence.md',
@@ -438,7 +467,7 @@ try {
   symlinkSync(dirtyRepo, alias);
   const aliasedCard = cli(repo, 'card-check.mjs', [card(alias)]);
   assert.equal(aliasedCard.status, 0, aliasedCard.stdout || aliasedCard.stderr);
-  console.log('  ✓ 人工说明须签收，非交互终端拒绝，HEAD 中原样旧说明仍可读');
+  console.log('  ✓ 人工签收兼容固定基线内的原样旧说明，新声明提交后和显式 --base 复核仍失败');
 
   console.log('回执契约：12 组通过');
 } finally {

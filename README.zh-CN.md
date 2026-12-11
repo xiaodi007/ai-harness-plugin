@@ -110,6 +110,7 @@ claude --plugin-dir ./plugins/harness
 | `checks.cardOnDone` | `block`（Stop 时拦一次）· `warn` · `off` |
 | `checks.foundation` | `warn` · `off` |
 | `checks.receipts` | `cite`（引用了的回执才核对）· `require`（每条 `[已验证]` 都要带命令回执或维护者签收）· `off` |
+| `checks.manualSignoffLegacyBase` | 可选。固定为完整 Git 提交 SHA，保留 `require` 档下同路径已完成卡中的原样历史人工声明。 |
 | `checks.redGreen` | `warn` · `require` · `off` |
 | `receiptScope.exclude` | 相对配置根的精确产物文件路径列表。回执时效仅提示。 |
 | `checks.testLock` | `block` · `warn` · `off` |

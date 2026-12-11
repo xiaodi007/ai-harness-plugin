@@ -112,6 +112,7 @@ The nearest `.harness.json` governs the project. Within Git, discovery stops at 
 | `checks.cardOnDone` | `block` (bounce the Stop once) · `warn` · `off` |
 | `checks.foundation` | `warn` · `off` |
 | `checks.receipts` | `cite` (check receipts that are cited) · `require` (every `[已验证]`, i.e. "verified", line needs a command receipt or a maintainer sign-off) · `off` |
+| `checks.manualSignoffLegacyBase` | Optional full Git commit SHA. Keeps unchanged historical manual claims on completed cards at the same path eligible under `require`. |
 | `checks.redGreen` | `warn` · `require` · `off` |
 | `receiptScope.exclude` | Exact paths to generated files, relative to the configuration root. Receipt freshness is advisory. |
 | `checks.testLock` | `block` · `warn` · `off` |

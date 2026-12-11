@@ -29,6 +29,7 @@ const STOP_WINDOW_HOURS = 6;
 const TABLE_ROW = /^\s*\|(.+)\|\s*$/;
 const TABLE_SEP = /^\s*\|[\s:|-]+\|\s*$/;
 const NEW_SHAPE = /^是/;
+const COMMIT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 const isNewShape = (map) => NEW_SHAPE.test((field(map, '', '新形态') ?? '').trim());
 
 function hasFilledTableRow(lines) {
@@ -194,15 +195,32 @@ export function redGreen(text, root) {
 
 // 内容检查之外，再对着仓库核对：不变量引用、单写者、回执、红绿。mode 取 .harness.json 的 checks.receipts（cite / require / off）。
 // 红绿按 checks.redGreen：require 进问题列表，warn（默认）进 warnings（传了才收），off 不查。
-function committedManualClaims(cardPath, project) {
-  if (!cardPath || !project.gitRoot) return [];
+function committedManualClaims(cardPath, project, legacyBase, comparisonBase) {
+  if (!cardPath || !project.gitRoot || typeof legacyBase !== 'string' || !COMMIT_ID.test(legacyBase)) return [];
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  const result = spawnSync('git', ['show', 'HEAD:' + relative(project.gitRoot, cardPath)], {
+  const git = (args) => spawnSync('git', ['--no-replace-objects', ...args], {
     cwd: project.gitRoot, env: { ...env, GIT_OPTIONAL_LOCKS: '0' }, encoding: 'utf8', timeout: 2500,
   });
-  if (result.status !== 0 || cardStatus(result.stdout) !== 'done') return [];
-  return evidenceLines(sections(result.stdout)).map((line) => line.match(EVIDENCE_LINE))
-    .filter((match) => match?.[1] === '已验证' && MANUAL_CLAIM.test(match[2])).map((match) => match[2].trim());
+  if (git(['merge-base', '--is-ancestor', legacyBase, 'HEAD']).status !== 0) return [];
+  const path = relative(project.gitRoot, cardPath);
+  const claimsAt = (commit) => {
+    const result = git(['show', commit + ':' + path]);
+    if (result.status !== 0 || cardStatus(result.stdout) !== 'done') return [];
+    return evidenceLines(sections(result.stdout)).map((line) => line.match(EVIDENCE_LINE))
+      .filter((match) => match?.[1] === '已验证' && MANUAL_CLAIM.test(match[2])).map((match) => match[2].trim());
+  };
+  const legacy = claimsAt(legacyBase);
+  if (!legacy.length || comparisonBase === undefined || comparisonBase === legacyBase) return legacy;
+  const comparison = git(['rev-parse', '--verify', '--quiet', '--end-of-options', comparisonBase + '^{commit}']);
+  if (comparison.status !== 0) return [];
+  // 显式复核基线只能缩小历史豁免，重复声明也按次数取交集。
+  const compared = claimsAt(comparison.stdout.trim());
+  return legacy.filter((claim) => {
+    const index = compared.indexOf(claim);
+    if (index === -1) return false;
+    compared.splice(index, 1);
+    return true;
+  });
 }
 
 function newShapeWarning(root, map, rows, samples, localStop) {
@@ -221,7 +239,7 @@ function newShapeWarning(root, map, rows, samples, localStop) {
   return modules.size >= 2 ? '工作区或卡片涉及多个代码目录 ' + [...modules].slice(0, 3).join('、') + '，请确认是否应标「新形态：是」' : null;
 }
 
-export function checkCardInRepo(text, root, config = {}, warnings = null, samples = new Map(), cardPath = null, localStop = false, base = 'HEAD') {
+export function checkCardInRepo(text, root, config = {}, warnings = null, samples = new Map(), cardPath = null, localStop = false, base) {
   const problems = checkCard(text);
   if (!root) return problems;
   const map = sections(text);
@@ -269,7 +287,7 @@ export function checkCardInRepo(text, root, config = {}, warnings = null, sample
       const ids = line.match(RECEIPT_ID) ?? [];
       if (!ids.length && mode === 'require') {
         if (MANUAL_CLAIM.test(line)) {
-          legacy ??= committedManualClaims(cardPath, project ?? resolveProject(root));
+          legacy ??= committedManualClaims(cardPath, project ?? resolveProject(root), config.checks?.manualSignoffLegacyBase, base);
           const old = legacy.indexOf(line);
           if (old !== -1) legacy.splice(old, 1);
           else problems.push('回执（新增人工说明需由维护者签收；待确认请标为 [未验证]）');
@@ -726,9 +744,9 @@ if (self && process.argv.includes('--self-test')) {
 } else if (self) {
   const args = process.argv.slice(2);
   const baseIndex = args.indexOf('--base');
-  const base = baseIndex < 0 ? 'HEAD' : args[baseIndex + 1];
+  const base = baseIndex < 0 ? undefined : args[baseIndex + 1];
   const files = args.filter((arg, i) => !arg.startsWith('--') && (baseIndex < 0 || i !== baseIndex + 1));
-  if (!files.length || !base || base.startsWith('-')) {
+  if (!files.length || (baseIndex >= 0 && (!base || base.startsWith('-')))) {
     console.error('用法：node card-check.mjs [--base <提交>] <任务卡.md…>'); process.exit(2);
   }
   let red = false;
